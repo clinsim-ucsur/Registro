@@ -104,6 +104,7 @@ const SHIFT_LABELS: Record<string, string> = {
   INTERMEDIO: "Intermedio",
   TARDE: "Tarde",
   NOCHE: "Noche",
+  DESCANSO: "Descanso (Cambio de Turno)",
 }
 
 const KIOSK_STORAGE_KEY = "clinsim_kiosk_config"
@@ -170,6 +171,12 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
   } | null>(null)
   const [dailyProgram, setDailyProgram] = useState<UserDailyProgramSummary | null>(null)
   const [selectedShift, setSelectedShift] = useState<Shift | null>(null)
+  const [isDescansoDay, setIsDescansoDay] = useState<boolean>(false)
+  const [descansoWarningMessage, setDescansoWarningMessage] = useState<string | null>(null)
+  const [pendingRestDaySubmit, setPendingRestDaySubmit] = useState<{
+    data: z.infer<typeof formSchema>
+    type: RecordType
+  } | null>(null)
   const [isOffline, setIsOffline] = useState(false)
   const [todayLastRecord, setTodayLastRecord] = useState<RecordType | null | "loading">(null)
   const [todayRecords, setTodayRecords] = useState<TodayAttendanceRecordLite[]>([])
@@ -597,6 +604,9 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       setTechnicianAssignment(null)
       setDailyProgram(null)
       setSelectedShift(null)
+      setIsDescansoDay(false)
+      setDescansoWarningMessage(null)
+      setPendingRestDaySubmit(null)
       setConnectionError(false)
     }
   }
@@ -616,6 +626,9 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       setTechnicianAssignment(null)
       setDailyProgram(null)
       setSelectedShift(null)
+      setIsDescansoDay(false)
+      setDescansoWarningMessage(null)
+      setPendingRestDaySubmit(null)
       setConnectionError(false)
     }
   }, [watchDni, boundDni, kioskConfig])
@@ -659,6 +672,8 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
 
     if (res.success && res.user) {
       setValidatedUser(res.user)
+      setIsDescansoDay(Boolean(res.isDescanso))
+      setDescansoWarningMessage(res.descansoMessage || null)
 
       if (res.user.role === Role.TECNICO && res.technicianAssignment) {
         setTechnicianAssignment(res.technicianAssignment)
@@ -1109,7 +1124,11 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     currentLimaMins,
   ])
 
-  const onSubmit = async (data: z.infer<typeof formSchema>, type: RecordType) => {
+  const onSubmit = async (
+    data: z.infer<typeof formSchema>,
+    type: RecordType,
+    confirmedRestDay = false
+  ) => {
     if (!kioskConfig && boundDni && data.dni !== boundDni) {
       form.setValue("dni", boundDni)
       toast.error(
@@ -1122,6 +1141,13 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       toast.error("Debe ingresar un DNI válido primero")
       return
     }
+
+    // Si hoy es su DÍA DE DESCANSO, mostrar alerta de confirmación con opción de marcar de todas formas
+    if (isDescansoDay && !confirmedRestDay) {
+      setPendingRestDaySubmit({ data, type })
+      return
+    }
+    setPendingRestDaySubmit(null)
 
     // Si marca desde su celular personal y es Docente o Paciente Simulado, solicitar permiso de notificación para avisos de rotación
     if (!kioskConfig && isModuleRole) {
@@ -1252,6 +1278,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
           expectedEntryTime: resolvedExpectedEntry,
           kioskToken: kioskConfig?.token,
           devicePayload,
+          allowOnRestDay: Boolean(isDescansoDay && confirmedRestDay),
           clientTimestamp: new Date(),
           location,
           isOfflineSync: false,
@@ -1738,6 +1765,20 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
                       </div>
                     )}
 
+                    {/* Aviso de Día de Descanso con opción de marcar asistencia de todas formas */}
+                    {isDescansoDay && (
+                      <div className="p-3 sm:p-3.5 rounded-xl bg-amber-50 border-2 border-amber-300 text-amber-950 space-y-1 animate-fade-in-up">
+                        <p className="text-xs sm:text-sm font-black flex items-center gap-1.5">
+                          <span>🏖️</span>
+                          <span>Aviso: Hoy figura como tu DÍA DE DESCANSO</span>
+                        </p>
+                        <p className="text-[11px] sm:text-xs font-semibold text-amber-900 leading-snug">
+                          {descansoWarningMessage ||
+                            "Según el cronograma oficial hoy te corresponde descansar. Si estás trabajando por un cambio interno de turno, puedes presionar el botón inferior para marcar asistencia de todas formas."}
+                        </p>
+                      </div>
+                    )}
+
                     {/* CASO 1: Resumen para TÉCNICOS (Quién marca, Hora que marca / turno y Sede) */}
                     {validatedUser.role === Role.TECNICO && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-3">
@@ -2055,6 +2096,61 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
           })()}
         </form>
       </Form>
+
+      {/* Modal de Confirmación cuando el colaborador marca en su Día de Descanso */}
+      {pendingRestDaySubmit && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/65 backdrop-blur-sm p-4 animate-fade-in-up">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl border-2 border-amber-200 space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center text-xl shrink-0">
+                  🏖️
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900">
+                    Hoy es tu Día de Descanso
+                  </h3>
+                  <p className="text-xs font-semibold text-slate-500">
+                    {validatedUser?.name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingRestDaySubmit(null)}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className="text-xs sm:text-sm font-medium text-slate-700 leading-relaxed">
+              Según el cronograma oficial hoy te corresponde descansar. Si estás trabajando por un <strong>cambio interno de turno</strong>, puedes registrar tu{" "}
+              <strong>{pendingRestDaySubmit.type}</strong> de todas formas.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setPendingRestDaySubmit(null)}
+                className="h-10 px-4 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="button"
+                onClick={() =>
+                  void onSubmit(pendingRestDaySubmit.data, pendingRestDaySubmit.type, true)
+                }
+                className="h-10 px-5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs cursor-pointer shadow-md shadow-amber-500/20"
+              >
+                Sí, marcar {pendingRestDaySubmit.type.toLowerCase()} de todas formas
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

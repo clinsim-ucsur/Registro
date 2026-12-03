@@ -1676,6 +1676,66 @@ async function main() {
     }
   }
 
+  // 20.4 Marcación en Día de Descanso (cambio interno de turno): exige confirmación y permite marcar de todas formas
+  const sampleTech = await prisma.user.findFirst({
+    where: { role: Role.TECNICO },
+    include: { campus: true },
+  })
+  const firstCampus = await prisma.campus.findFirst()
+  if (sampleTech && firstCampus) {
+    const restDateStr = "2026-01-18"
+    const restSched = await prisma.technicianSchedule.upsert({
+      where: { userId_date: { userId: sampleTech.id, date: restDateStr } },
+      update: { shift: Shift.DESCANSO, campusId: firstCampus.id },
+      create: {
+        userId: sampleTech.id,
+        date: restDateStr,
+        campusId: firstCampus.id,
+        shift: Shift.DESCANSO,
+        expectedEntryTime: "00:00",
+      },
+    })
+
+    const { registerAttendanceAction } = await import("../src/actions/attendance")
+    const restWithoutConfirm = await registerAttendanceAction({
+      userId: sampleTech.id,
+      role: Role.TECNICO,
+      type: "ENTRADA",
+      campusId: firstCampus.name,
+      kioskToken: "CLINSIM_KIOSK_AUTHORIZED_2026_" + firstCampus.name,
+      isOfflineSync: true,
+      clientTimestamp: new Date(`${restDateStr}T08:00:00-05:00`),
+      allowOnRestDay: false,
+    })
+
+    const restWithConfirm = await registerAttendanceAction({
+      userId: sampleTech.id,
+      role: Role.TECNICO,
+      type: "ENTRADA",
+      campusId: firstCampus.name,
+      kioskToken: "CLINSIM_KIOSK_AUTHORIZED_2026_" + firstCampus.name,
+      isOfflineSync: true,
+      clientTimestamp: new Date(`${restDateStr}T08:00:00-05:00`),
+      allowOnRestDay: true,
+    })
+
+    assert(
+      restWithoutConfirm.success === false &&
+        (restWithoutConfirm as any).requiresRestDayConfirmation === true &&
+        restWithConfirm.success === true,
+      "Marcación en Día de Descanso (Cambio Interno): Avisa que es descanso y permite marcar asistencia de todas formas al confirmar"
+    )
+
+    // Limpiar turno y marcación temporal de prueba
+    await prisma.attendanceRecord.deleteMany({
+      where: {
+        userId: sampleTech.id,
+        timestamp: new Date(`${restDateStr}T08:00:00-05:00`),
+      },
+    })
+    await prisma.technicianSchedule.delete({ where: { id: restSched.id } })
+  }
+
   console.log("\n==================================================")
   console.log(`  RESUMEN DE PRUEBAS: ${passedTests} de ${totalTests} EXITOSAS`)
   console.log("==================================================")

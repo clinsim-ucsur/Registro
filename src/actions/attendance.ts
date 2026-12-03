@@ -171,8 +171,27 @@ async function buildAttendanceDirectory(): Promise<Record<string, any>> {
 
         if (effectiveRole === Role.TECNICO && todaySched?.shift === Shift.DESCANSO) {
           directory[dniKey] = {
-            success: false,
-            message: `🏖️ Hola ${user.name}, hoy tienes asignado tu DÍA DE DESCANSO según el cronograma oficial. No requieres registrar asistencia.`,
+            success: true,
+            isDescanso: true,
+            descansoMessage: `🏖️ Hola ${user.name}, hoy tienes asignado tu DÍA DE DESCANSO según el cronograma oficial. Si estás trabajando por un cambio interno de turno, puedes marcar asistencia de todas formas.`,
+            user: {
+              id: user.id,
+              name: user.name,
+              role: effectiveRole,
+              campusId: user.campusId,
+              campusName: todaySched.campus?.name || user.campus?.name || "Campus Villa",
+              defaultShift: user.defaultShift,
+            },
+            lastRecordType: lastRecordByUserId.get(user.id) ?? null,
+            todayRecords: todayRecordsByUserId.get(user.id) ?? [],
+            technicianAssignment: {
+              campusName: todaySched.campus?.name || user.campus?.name || "Campus Villa",
+              shift: Shift.DESCANSO,
+              expectedEntryTime: "00:00",
+              expectedExitTime: "00:00",
+              source: "SCHEDULE",
+            },
+            dailyProgram: null,
           }
           continue
         }
@@ -576,12 +595,10 @@ export async function validateUserAction(
     const isAdmin = user.role === Role.SUPER_ADMIN || user.role === Role.ADMIN_SECUNDARIO
     const effectiveRole: Role = isAdmin ? (roleOverride || Role.DOCENTE) : user.role
 
-    if (effectiveRole === Role.TECNICO && todaySched?.shift === Shift.DESCANSO) {
-      return {
-        success: false,
-        message: `🏖️ Hola ${user.name}, hoy tienes asignado tu DÍA DE DESCANSO según el cronograma oficial. No requieres registrar asistencia.`,
-      }
-    }
+    const isDescansoDay = effectiveRole === Role.TECNICO && todaySched?.shift === Shift.DESCANSO
+    const descansoMessage = isDescansoDay
+      ? `🏖️ Hola ${user.name}, hoy tienes asignado tu DÍA DE DESCANSO según el cronograma oficial. Si estás trabajando por un cambio interno de turno, puedes marcar asistencia de todas formas.`
+      : undefined
 
     if (effectiveRole === Role.TECNICO && (todaySched?.shift === Shift.COMISION || (!todaySched && user.defaultShift === Shift.COMISION))) {
       return {
@@ -672,6 +689,8 @@ export async function validateUserAction(
 
     const result = {
       success: true,
+      isDescanso: isDescansoDay,
+      descansoMessage,
       user: {
         id: user.id,
         name: user.name,
@@ -976,6 +995,7 @@ type RegisterAttendanceData = {
   expectedEntryTime?: string
   kioskToken?: string
   devicePayload?: DeviceTokenPayload | null
+  allowOnRestDay?: boolean
   isOfflineSync?: boolean
   clientTimestamp?: Date 
   location?: { lat: number; lng: number; accuracy?: number }
@@ -1021,11 +1041,16 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
       return { success: false, message: "El usuario ya no existe en el sistema." }
     }
 
+    const isWorkingOnRestDay = Boolean(
+      data.role === Role.TECNICO && scheduledShift && scheduledShift.shift === Shift.DESCANSO
+    )
+
     if (data.role === Role.TECNICO) {
-      if (scheduledShift && scheduledShift.shift === Shift.DESCANSO) {
+      if (isWorkingOnRestDay && !data.allowOnRestDay) {
         return {
           success: false,
-          message: `Hoy tienes asignado tu DÍA DE DESCANSO programado. ¡Que tengas un buen descanso!`,
+          requiresRestDayConfirmation: true,
+          message: `🏖️ Hoy tienes asignado tu DÍA DE DESCANSO según el cronograma. Confirma si deseas marcar asistencia de todas formas por cambio interno de turno.`,
         }
       }
 
@@ -1346,9 +1371,10 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
           enableLateTolerance: !isLateToleranceDisabled,
         }
 
-        status = techCustomOverride?.freeOutOfHours
-          ? RecordStatus.A_TIEMPO
-          : calculateStatusFromRule(recordTimestamp, techRule)
+        status =
+          isWorkingOnRestDay || techCustomOverride?.freeOutOfHours
+            ? RecordStatus.A_TIEMPO
+            : calculateStatusFromRule(recordTimestamp, techRule)
       } else {
         const matchedRule = findApplicableToleranceRule(allRules, finalCampusId || undefined, data.role)
         if (resolvedExpectedEntryTime) {
