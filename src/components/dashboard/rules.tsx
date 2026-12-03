@@ -22,6 +22,8 @@ import {
   toggleAllToleranceRulesLateAction,
   getTechnicianCustomRulesAction,
   saveTechnicianCustomRuleAction,
+  getSummerScheduleModeAction,
+  toggleSummerScheduleModeAction,
   type ToleranceRuleInput
 } from "@/actions/tolerance"
 import type { TechnicianCustomRuleEntry } from "@/lib/tech-custom-rules"
@@ -261,16 +263,43 @@ export function DashboardRules({
   const [techCustomLate, setTechCustomLate] = useState<string>("")
   const [isSavingTechCustom, setIsSavingTechCustom] = useState<boolean>(false)
 
+  // Modo Horario de Verano para Técnicos (Intermedio L-V 08:00-17:00, Sábados 07:00-16:00)
+  const [summerModeEnabled, setSummerModeEnabled] = useState<boolean>(false)
+  const [isTogglingSummer, setIsTogglingSummer] = useState<boolean>(false)
+
   useEffect(() => {
     void (async () => {
       try {
-        const res = await getTechnicianCustomRulesAction()
+        const [res, summerRes] = await Promise.all([
+          getTechnicianCustomRulesAction(),
+          getSummerScheduleModeAction(),
+        ])
         if (res.success && res.map) {
           setTechCustomMap(res.map)
+        }
+        if (summerRes.success && summerRes.config) {
+          setSummerModeEnabled(Boolean(summerRes.config.enabled))
         }
       } catch {}
     })()
   }, [])
+
+  const handleToggleSummerMode = async (enable: boolean) => {
+    setIsTogglingSummer(true)
+    try {
+      const res = await toggleSummerScheduleModeAction(enable)
+      if (res.success) {
+        setSummerModeEnabled(enable)
+        toast.success(res.message)
+      } else {
+        toast.error(res.message)
+      }
+    } catch {
+      toast.error("Error al actualizar el Horario de Verano.")
+    } finally {
+      setIsTogglingSummer(false)
+    }
+  }
 
   const openTechCustomModal = (tech: TechnicianUser) => {
     const existing = techCustomMap[tech.id]
@@ -1061,8 +1090,71 @@ export function DashboardRules({
           </div>
         </div>
 
-        {/* PANEL DE CONTROL GENERAL DE TARDANZAS */}
-        <div className="grid grid-cols-1 gap-4">
+        {/* PANEL DE CONTROL GENERAL DE TARDANZAS Y HORARIO DE VERANO */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Horario de Verano (Técnicos) */}
+          <div className={`p-5 rounded-3xl border-2 shadow-sm flex flex-col justify-between space-y-3 transition-colors ${
+            summerModeEnabled
+              ? "bg-gradient-to-br from-amber-50 via-orange-50/60 to-white border-amber-300"
+              : "bg-white border-slate-200/90"
+          }`}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className={`p-2.5 rounded-2xl ${summerModeEnabled ? "bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-md shadow-amber-500/20" : "bg-slate-200 text-slate-600"}`}>
+                  <Sun size={22} />
+                </div>
+                <div>
+                  <h4 className="text-sm font-black text-slate-800">
+                    Horario de Verano (Técnicos)
+                  </h4>
+                  <p className="text-xs text-slate-600 font-medium mt-0.5">
+                    {summerModeEnabled
+                      ? "Activo: Todos los técnicos pasan a Turno Intermedio (L-V 8:00 AM — 5:00 PM | Sábados 7:00 AM — 4:00 PM)."
+                      : "Inactivo: Los técnicos usan sus turnos regulares. Al activarlo, todos pasan a Intermedio (L-V 8-5, Sáb 7-4)."}
+                  </p>
+                </div>
+              </div>
+              <span className={`px-2.5 py-1 rounded-full text-[11px] font-black uppercase tracking-wider shrink-0 ${
+                summerModeEnabled ? "bg-amber-500 text-white shadow-xs" : "bg-slate-100 text-slate-600 border border-slate-200"
+              }`}>
+                {summerModeEnabled ? "☀️ Verano Activo" : "Regular"}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-200/70 gap-2 flex-wrap">
+              <div className="flex flex-wrap gap-1.5 text-[11px] font-bold">
+                <span className="px-2 py-0.5 rounded-lg bg-white border border-amber-200 text-amber-800">
+                  L-V: 8:00 AM — 5:00 PM
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-white border border-orange-200 text-orange-800">
+                  Sáb: 7:00 AM — 4:00 PM
+                </span>
+              </div>
+              <div className="flex gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isTogglingSummer || !summerModeEnabled}
+                  onClick={() => handleToggleSummerMode(false)}
+                  className="text-xs font-bold text-slate-600 hover:bg-slate-100 h-8 rounded-xl"
+                >
+                  Desactivar
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isTogglingSummer || summerModeEnabled}
+                  onClick={() => handleToggleSummerMode(true)}
+                  className="text-xs font-bold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white h-8 rounded-xl"
+                >
+                  {isTogglingSummer ? <Loader2 size={14} className="animate-spin mr-1" /> : null}
+                  Activar Verano
+                </Button>
+              </div>
+            </div>
+          </div>
+
           {/* Control de Tardanzas */}
           <div className="p-5 rounded-3xl bg-white border-2 border-slate-200/90 shadow-sm flex flex-col justify-between space-y-3">
             <div className="flex items-start justify-between gap-3">

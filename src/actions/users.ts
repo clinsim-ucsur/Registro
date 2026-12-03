@@ -101,7 +101,7 @@ export async function bulkUploadUsersAction(data: { name: string, dni: string, r
         writeOperations.push(() =>
           prisma.user.update({
             where: { dni: dniStr },
-            data: { name: item.name.toString().trim(), role: userRole, campusId: finalCampusId },
+            data: { name: item.name.toString().trim(), role: userRole, campusId: finalCampusId, isActive: true },
           })
         )
         updatedCount++
@@ -265,7 +265,34 @@ export async function createUserAction(data: {
     const effectiveRole = session?.scopedRole === "PACIENTE_SIMULADO" ? Role.PACIENTE_SIMULADO : data.role
 
     const existing = await prisma.user.findUnique({ where: { dni: data.dni } })
-    if (existing) return { success: false, message: "El DNI ya se encuentra registrado." }
+    if (existing) {
+      if (!existing.isActive) {
+        await prisma.user.update({
+          where: { id: existing.id },
+          data: {
+            name: data.name,
+            role: effectiveRole,
+            campusId: data.campusId || null,
+            defaultShift: data.defaultShift || null,
+            isActive: true,
+          },
+        })
+        await recordAuditLog({
+          actorName: session?.name || "Administrador",
+          actorDni: session?.dni || "—",
+          actorRole: session?.role || "SUPER_ADMIN",
+          category: "USERS",
+          action: "Reactivación de Personal Operativo",
+          target: `${data.name} (${data.dni})`,
+          details: `Personal reactivado con rol operativo: ${effectiveRole} conservando su historial previo.`,
+        })
+        const { invalidateAttendanceDirectoryCache } = await import("@/actions/attendance")
+        await invalidateAttendanceDirectoryCache()
+        revalidatePath("/dashboard")
+        return { success: true, message: "Usuario reactivado con éxito conservando su historial previo." }
+      }
+      return { success: false, message: "El DNI ya se encuentra registrado." }
+    }
 
     await prisma.user.create({
       data: {
@@ -296,17 +323,43 @@ export async function createUserAction(data: {
 }
 
 // ---------------------------------------------
-// CRUD: ELIMINAR USUARIO
+// CRUD: ELIMINAR / DAR DE BAJA USUARIO (PRESERVANDO HISTORIAL DE MARCACIÓN)
 // ---------------------------------------------
 export async function deleteUserAction(dni: string) {
   try {
-    const user = await prisma.user.findUnique({ where: { dni } })
+    const user = await prisma.user.findUnique({
+      where: { dni },
+      include: { _count: { select: { records: true } } },
+    })
     if (!user) return { success: false, message: "Usuario no encontrado." }
 
-    // Borramos registros asociados primero para no romper la llave foránea
-    await prisma.attendanceRecord.deleteMany({ where: { userId: user.id } })
-    // Borramos al usuario
-    await prisma.user.delete({ where: { id: user.id } })
+    const mustPreserveHistory = user.role === Role.TECNICO || user._count.records > 0
+
+    if (mustPreserveHistory) {
+      // Baja lógica: oculta al técnico/usuario del listado activo pero conserva 100% de su historial de marcaciones
+      await prisma.technicianSchedule.deleteMany({ where: { userId: user.id } })
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          isActive: false,
+          adminRole: null,
+          password: null,
+          permissions: [],
+        },
+      })
+    } else {
+      await prisma.user.delete({ where: { id: user.id } })
+    }
+
+    // Liberar token de dispositivo vinculado si existiera y refrescar caché de directorio
+    try {
+      const { unbindDeviceForDni } = await import("@/lib/device-binding")
+      await unbindDeviceForDni(user.dni)
+    } catch {}
+    try {
+      const { invalidateAttendanceDirectoryCache } = await import("@/actions/attendance")
+      await invalidateAttendanceDirectoryCache()
+    } catch {}
 
     const session = await getAdminSession().catch(() => null)
     await recordAuditLog({
@@ -314,13 +367,27 @@ export async function deleteUserAction(dni: string) {
       actorDni: session?.dni || "—",
       actorRole: session?.role || "SUPER_ADMIN",
       category: "USERS",
-      action: "Baja de Personal Operativo",
+      action: mustPreserveHistory
+        ? "Baja de Personal (Historial Preservado)"
+        : "Baja de Personal Operativo",
       target: `${user.name} (${user.dni})`,
-      details: `Se eliminó la ficha del colaborador (${user.role}).`,
+      details: mustPreserveHistory
+        ? `Se retiró del listado activo (${user.role}) conservando sus ${user._count.records} marcaciones históricas.`
+        : `Se eliminó la ficha del colaborador (${user.role}) sin marcaciones registradas.`,
     })
 
-    revalidatePath("/dashboard")
-    return { success: true, message: "Usuario eliminado definitivamente." }
+    try {
+      revalidatePath("/dashboard")
+      revalidatePath("/")
+    } catch {}
+
+    return {
+      success: true,
+      preservedHistory: mustPreserveHistory,
+      message: mustPreserveHistory
+        ? `${user.name} fue retirado del listado activo. Su historial de marcaciones (${user._count.records}) se conservó intacto.`
+        : "Usuario eliminado definitivamente.",
+    }
   } catch (error) {
     console.error(error)
     return { success: false, message: "Ocurrió un error al intentar eliminar al usuario." }

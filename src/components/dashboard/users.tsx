@@ -529,7 +529,7 @@ export function DashboardUsers({
             <AlertTriangle size={32} />
           </div>
           <p className="text-slate-600 font-medium">
-            ¿Estás seguro que deseas eliminar a <strong>{deletingUser?.name}</strong>? Esta acción borrará también todo su historial de asistencia de forma permanente.
+            ¿Estás seguro que deseas retirar a <strong>{deletingUser?.name}</strong> del listado activo? Su historial de marcaciones se conservará intacto en los reportes y analíticas.
           </p>
           <div className="flex gap-4 w-full mt-6">
             <Button variant="outline" className="flex-1 h-14 rounded-xl font-bold border-slate-200 hover:bg-slate-50 text-slate-600" onClick={() => setDeletingUser(null)} disabled={isProcessing}>Cancelar</Button>

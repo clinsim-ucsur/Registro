@@ -1100,3 +1100,66 @@ export async function getDailyProgramForUser(
   const allSessions = await fetchDailyProgramSessions()
   return matchDailyProgramFromSessions(allSessions, userName, userRole, fallbackCampusName)
 }
+
+/**
+ * Determina si el nombre de sede corresponde a Campus Ate (donde el ingreso
+ * del técnico varía según la primera actividad programada en el Excel del día).
+ */
+export function isAteCampusName(campusName?: string | null): boolean {
+  if (!campusName) return false
+  const clean = campusName
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+  return /\bATE\b/.test(clean)
+}
+
+export interface DynamicCampusTechEntryResult {
+  found: boolean
+  expectedEntryTime?: string // "HH:mm" (1 hora antes de la primera actividad del día en esa sede)
+  firstActivityTime?: string // "HH:mm"
+  firstActivityName?: string
+  totalCampusSessions?: number
+  campusName?: string
+}
+
+/**
+ * Calcula dinámicamente el horario esperado de ingreso para un técnico de Campus Ate
+ * tomando la primera actividad programada en el Excel diario para esa sede y restando
+ * `leadMinutes` (por defecto 60 minutos: ej. actividad 09:00 -> ingreso técnico 08:00).
+ */
+export function getDynamicTechnicianEntryForCampusFromSessions(
+  sessions: NormalizedProgramSession[],
+  campusName?: string | null,
+  leadMinutes = 60
+): DynamicCampusTechEntryResult {
+  if (!sessions || sessions.length === 0 || !isAteCampusName(campusName)) {
+    return { found: false }
+  }
+
+  const ateSessions = sessions.filter((s) => isAteCampusName(s.campusName))
+  if (ateSessions.length === 0) {
+    return { found: false }
+  }
+
+  let earliest = ateSessions[0]
+  for (let i = 1; i < ateSessions.length; i++) {
+    if (ateSessions[i].startMinutes < earliest.startMinutes) {
+      earliest = ateSessions[i]
+    }
+  }
+
+  const entryMinutes = Math.max(0, earliest.startMinutes - leadMinutes)
+  const h = Math.floor(entryMinutes / 60)
+  const m = entryMinutes % 60
+  const expectedEntryTime = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`
+
+  return {
+    found: true,
+    expectedEntryTime,
+    firstActivityTime: earliest.horaInicio,
+    firstActivityName: earliest.courseName || earliest.sesion || "Actividad Programada",
+    totalCampusSessions: ateSessions.length,
+    campusName: earliest.campusName || "Campus Ate",
+  }
+}

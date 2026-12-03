@@ -22,9 +22,15 @@ import {
   matchDailyProgramFromSessions,
   resolveUserModulesState,
   getCurrentLimaMinutes,
+  isAteCampusName,
+  getDynamicTechnicianEntryForCampusFromSessions,
   type UserDailyProgramSummary,
   type TodayAttendanceRecordLite,
 } from "@/lib/daily-program-api"
+import {
+  getSummerScheduleConfig,
+  resolveSummerShiftForDay,
+} from "@/lib/summer-schedule"
 import { calculateExpectedExitTime } from "@/lib/overtime"
 import {
   findApplicableToleranceRule,
@@ -117,8 +123,9 @@ async function buildAttendanceDirectory(): Promise<Record<string, any>> {
         day: "2-digit",
       }).format(now)
 
-      const [users, todayRecords, todaySchedules, allRules, dailySessions] = await Promise.all([
+      const [users, todayRecords, todaySchedules, allRules, dailySessions, summerConfig] = await Promise.all([
         prisma.user.findMany({
+          where: { isActive: true },
           select: {
             id: true,
             name: true,
@@ -140,7 +147,11 @@ async function buildAttendanceDirectory(): Promise<Record<string, any>> {
         }),
         getCachedToleranceRulesList(),
         fetchDailyProgramSessions(),
+        getSummerScheduleConfig(),
       ])
+
+      const currentDayOfWeek = limaDayOfWeek(now)
+      const activeSummerShift = resolveSummerShiftForDay(currentDayOfWeek, summerConfig)
 
       const lastRecordByUserId = new Map<string, RecordType>()
       const todayRecordsByUserId = new Map<string, TodayAttendanceRecordLite[]>()
@@ -212,7 +223,33 @@ async function buildAttendanceDirectory(): Promise<Record<string, any>> {
         let dailyProgram: UserDailyProgramSummary | null = null
 
         if (effectiveRole === Role.TECNICO) {
-          if (todaySched) {
+          const effectiveCampusName = todaySched?.campus?.name || user.campus?.name || "Campus Villa"
+          const ateDynamic = isAteCampusName(effectiveCampusName)
+            ? getDynamicTechnicianEntryForCampusFromSessions(dailySessions, effectiveCampusName, 60)
+            : { found: false }
+
+          if (ateDynamic.found && ateDynamic.expectedEntryTime) {
+            technicianAssignment = {
+              campusName: effectiveCampusName,
+              shift: todaySched?.shift || activeSummerShift?.shift || user.defaultShift || Shift.INTERMEDIO,
+              expectedEntryTime: ateDynamic.expectedEntryTime,
+              expectedExitTime: calculateExpectedExitTime(ateDynamic.expectedEntryTime, 9),
+              source: "ATE_DAILY_EXCEL",
+              ateDynamicInfo: {
+                firstActivityTime: ateDynamic.firstActivityTime,
+                firstActivityName: ateDynamic.firstActivityName,
+              },
+            }
+          } else if (activeSummerShift) {
+            technicianAssignment = {
+              campusName: effectiveCampusName,
+              shift: activeSummerShift.shift,
+              expectedEntryTime: activeSummerShift.expectedEntryTime,
+              expectedExitTime: activeSummerShift.expectedExitTime,
+              source: "SUMMER_SCHEDULE",
+              summerLabel: activeSummerShift.label,
+            }
+          } else if (todaySched) {
             let expectedTime = todaySched.expectedEntryTime
             const def = DEFAULT_SHIFT_TIMES[todaySched.shift as Shift] || DEFAULT_SHIFT_TIMES.MANANA
             if (todaySched.shift === Shift.INTERMEDIO && expectedTime === "13:00") expectedTime = def.entry
@@ -224,7 +261,7 @@ async function buildAttendanceDirectory(): Promise<Record<string, any>> {
               expectedTime = "13:00"
             }
             technicianAssignment = {
-              campusName: todaySched.campus?.name || user.campus?.name || "Campus Villa",
+              campusName: effectiveCampusName,
               shift: todaySched.shift,
               expectedEntryTime: expectedTime,
               expectedExitTime: calculateExpectedExitTime(expectedTime, 9),
@@ -241,7 +278,7 @@ async function buildAttendanceDirectory(): Promise<Record<string, any>> {
               ) || null
             const expectedEntry = matchingRule?.expectedEntryTime || def.entry
             technicianAssignment = {
-              campusName: user.campus?.name || "Campus Villa",
+              campusName: effectiveCampusName,
               shift: defaultShift,
               expectedEntryTime: expectedEntry,
               expectedExitTime: calculateExpectedExitTime(expectedEntry, 9),
@@ -413,10 +450,10 @@ export async function activateDeviceWithDniAction(params: {
 
     const user = await prisma.user.findUnique({
       where: { dni: cleanDni },
-      select: { id: true, name: true, dni: true, role: true },
+      select: { id: true, name: true, dni: true, role: true, isActive: true },
     })
-    if (!user) {
-      return { success: false, message: "El DNI ingresado no se encuentra registrado en el sistema." }
+    if (!user || !user.isActive) {
+      return { success: false, message: "El DNI ingresado no se encuentra activo en el sistema." }
     }
 
     const res = await activateOrVerifyDeviceTokenForUser({
@@ -530,8 +567,8 @@ export async function validateUserAction(
         if (!forceFreshProgram) {
           return hit
         }
-        // Si es Técnico, no depende del Excel de programación diaria de simulación
-        if (hit.user?.role === Role.TECNICO) {
+        // Si es Técnico fuera de Campus Ate, no depende del Excel de programación diaria de simulación
+        if (hit.user?.role === Role.TECNICO && !isAteCampusName(hit.user?.campusName)) {
           return hit
         }
       }
@@ -551,14 +588,15 @@ export async function validateUserAction(
       day: "2-digit",
     }).format(now)
 
-    // 1er lote rápido desde BD local/remota (sin bloquear por Google Sheets si es Técnico o DNI inválido)
-    const [user, userTodayRecords, todaySched, allRules] = await Promise.all([
+    // 1er lote rápido desde BD local/remota (sin bloquear por Google Sheets si es Técnico fuera de Ate o DNI inválido)
+    const [user, userTodayRecords, todaySched, allRules, summerConfig] = await Promise.all([
       prisma.user.findUnique({
         where: { dni: cleanDni },
         select: {
           id: true,
           name: true,
           role: true,
+          isActive: true,
           campusId: true,
           defaultShift: true,
           campus: {
@@ -585,10 +623,11 @@ export async function validateUserAction(
         include: { campus: true },
       }),
       getCachedToleranceRulesList(),
+      getSummerScheduleConfig(),
     ])
 
-    if (!user) {
-      return { success: false, message: "⚠ El DNI ingresado no se encuentra registrado en el sistema." }
+    if (!user || !user.isActive) {
+      return { success: false, message: "⚠ El DNI ingresado no se encuentra activo o registrado en el sistema." }
     }
 
     // Determinar el rol operativo automáticamente a partir del usuario en BD
@@ -613,7 +652,9 @@ export async function validateUserAction(
       shift: string
       expectedEntryTime: string
       expectedExitTime: string
-      source: "SCHEDULE" | "DEFAULT_PROFILE"
+      source: "SCHEDULE" | "DEFAULT_PROFILE" | "SUMMER_SCHEDULE" | "ATE_DAILY_EXCEL"
+      summerLabel?: string
+      ateDynamicInfo?: { firstActivityTime?: string; firstActivityName?: string }
     } | null = null
 
     let dailyProgram: UserDailyProgramSummary | null = null
@@ -625,7 +666,40 @@ export async function validateUserAction(
         ? allRules.find((r: any) => r.id === techCustom.customRuleId)
         : null
 
-      if (todaySched && !techCustom?.customEntryTime && !customLinkedRule) {
+      const effectiveCampusName = todaySched?.campus?.name || user.campus?.name || "Campus Villa"
+      const currentDayOfWeek = limaDayOfWeek(now)
+      const activeSummerShift = resolveSummerShiftForDay(currentDayOfWeek, summerConfig)
+
+      let ateDynamic: ReturnType<typeof getDynamicTechnicianEntryForCampusFromSessions> = { found: false }
+      if (!techCustom?.customEntryTime && !customLinkedRule && !isDescansoDay && isAteCampusName(effectiveCampusName)) {
+        try {
+          const dailySessions = await fetchDailyProgramSessions(2800, forceFreshProgram)
+          ateDynamic = getDynamicTechnicianEntryForCampusFromSessions(dailySessions, effectiveCampusName, 60)
+        } catch {}
+      }
+
+      if (ateDynamic.found && ateDynamic.expectedEntryTime) {
+        technicianAssignment = {
+          campusName: effectiveCampusName,
+          shift: todaySched?.shift || activeSummerShift?.shift || user.defaultShift || Shift.INTERMEDIO,
+          expectedEntryTime: ateDynamic.expectedEntryTime,
+          expectedExitTime: calculateExpectedExitTime(ateDynamic.expectedEntryTime, 9),
+          source: "ATE_DAILY_EXCEL",
+          ateDynamicInfo: {
+            firstActivityTime: ateDynamic.firstActivityTime,
+            firstActivityName: ateDynamic.firstActivityName,
+          },
+        }
+      } else if (!techCustom?.customEntryTime && !customLinkedRule && !isDescansoDay && activeSummerShift) {
+        technicianAssignment = {
+          campusName: effectiveCampusName,
+          shift: activeSummerShift.shift,
+          expectedEntryTime: activeSummerShift.expectedEntryTime,
+          expectedExitTime: activeSummerShift.expectedExitTime,
+          source: "SUMMER_SCHEDULE",
+          summerLabel: activeSummerShift.label,
+        }
+      } else if (todaySched && !techCustom?.customEntryTime && !customLinkedRule) {
         let expectedTime = todaySched.expectedEntryTime
         const def = DEFAULT_SHIFT_TIMES[todaySched.shift] || DEFAULT_SHIFT_TIMES.MANANA
         if (todaySched.shift === Shift.INTERMEDIO && expectedTime === "13:00") {
@@ -637,7 +711,7 @@ export async function validateUserAction(
         }
 
         technicianAssignment = {
-          campusName: todaySched.campus?.name || user.campus?.name || "Campus Villa",
+          campusName: effectiveCampusName,
           shift: todaySched.shift,
           expectedEntryTime: expectedTime,
           expectedExitTime: calculateExpectedExitTime(expectedTime, 9),
@@ -662,7 +736,7 @@ export async function validateUserAction(
         const expectedEntry =
           techCustom?.customEntryTime || matchingRule?.expectedEntryTime || def.entry
         technicianAssignment = {
-          campusName: todaySched?.campus?.name || user.campus?.name || "Campus Villa",
+          campusName: effectiveCampusName,
           shift: defaultShift,
           expectedEntryTime: expectedEntry,
           expectedExitTime: calculateExpectedExitTime(expectedEntry, 9),
@@ -1037,8 +1111,8 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
       getCachedToleranceRulesList(),
     ])
 
-    if (!user) {
-      return { success: false, message: "El usuario ya no existe en el sistema." }
+    if (!user || !user.isActive) {
+      return { success: false, message: "El usuario ya no se encuentra activo en el sistema." }
     }
 
     const isWorkingOnRestDay = Boolean(
@@ -1325,7 +1399,38 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
           techCustomOverride?.customEntryTime ||
           matchedShiftRule?.expectedEntryTime ||
           defShift.entry
-        if (!techCustomOverride?.customEntryTime && !techCustomOverride?.customRuleId && scheduledShift) {
+
+        // 1. Si no tiene regla individual manual, validar si corresponde horario dinámico de Sede Ate (Excel diario)
+        //    o Modo Horario de Verano (Intermedio L-V 08:00-17:00, Sábado 07:00-16:00)
+        let appliedDynamicAteOrSummer = false
+        if (!techCustomOverride?.customEntryTime && !techCustomOverride?.customRuleId && !isWorkingOnRestDay) {
+          if (isAteCampusName(resolvedCampusName)) {
+            try {
+              const dailySessions = await fetchDailyProgramSessions(2500, false)
+              const ateDynamic = getDynamicTechnicianEntryForCampusFromSessions(
+                dailySessions,
+                resolvedCampusName,
+                60
+              )
+              if (ateDynamic.found && ateDynamic.expectedEntryTime) {
+                resolvedEntryTime = ateDynamic.expectedEntryTime
+                appliedDynamicAteOrSummer = true
+              }
+            } catch {}
+          }
+
+          if (!appliedDynamicAteOrSummer) {
+            const summerConfig = await getSummerScheduleConfig()
+            const activeSummerShift = resolveSummerShiftForDay(currentDayOfWeek, summerConfig)
+            if (activeSummerShift) {
+              userShift = activeSummerShift.shift
+              resolvedEntryTime = activeSummerShift.expectedEntryTime
+              appliedDynamicAteOrSummer = true
+            }
+          }
+        }
+
+        if (!appliedDynamicAteOrSummer && !techCustomOverride?.customEntryTime && !techCustomOverride?.customRuleId && scheduledShift) {
           let sTime = scheduledShift.expectedEntryTime
           if (userShift === Shift.INTERMEDIO && sTime === "13:00") {
             sTime = resolvedEntryTime || defShift.entry

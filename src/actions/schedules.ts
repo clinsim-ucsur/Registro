@@ -165,10 +165,10 @@ export async function bulkUpsertTechnicianSchedulesAction(items: ScheduleItemInp
       return { success: false, message: "No hay registros para procesar." }
     }
 
-    // Precargar usuarios técnicos y sedes para resolución en memoria
+    // Precargar usuarios técnicos activos y sedes para resolución en memoria
     const [technicians, campuses] = await Promise.all([
       prisma.user.findMany({
-        where: { role: Role.TECNICO },
+        where: { role: Role.TECNICO, isActive: true },
         select: { id: true, name: true, dni: true },
       }),
       prisma.campus.findMany(),

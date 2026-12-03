@@ -85,9 +85,10 @@ export default async function DashboardPage() {
       }
     }),
     // Personal Operativo: Si es Coordinador de Pacientes Simulados, solo obtiene PACIENTE_SIMULADO.
-    // Los administrativos netos (role = SUPER_ADMIN / ADMIN_SECUNDARIO) NUNCA aparecen aquí.
+    // Los administrativos netos (role = SUPER_ADMIN / ADMIN_SECUNDARIO) y dados de baja (isActive=false) NUNCA aparecen aquí.
     prisma.user.findMany({
       where: {
+        isActive: true,
         role: scopedRole ? scopedRole : { in: ['DOCENTE', 'TECNICO', 'PACIENTE_SIMULADO'] },
         ...(scopedCampusId ? { campusId: scopedCampusId } : {}),
       },
@@ -98,6 +99,7 @@ export default async function DashboardPage() {
     hasAccess("admins") || hasAccess("kiosk")
       ? prisma.user.findMany({
           where: {
+            isActive: true,
             OR: [
               { adminRole: { in: ['SUPER_ADMIN', 'ADMIN_SECUNDARIO'] } },
               { role: { in: ['SUPER_ADMIN', 'ADMIN_SECUNDARIO'] } }

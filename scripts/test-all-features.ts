@@ -1736,6 +1736,143 @@ async function main() {
     await prisma.technicianSchedule.delete({ where: { id: restSched.id } })
   }
 
+  // =========================================================================
+  // 21. HORARIO DE VERANO, PRESERVACIÓN DE HISTORIAL AL ELIMINAR TÉCNICO Y VALIDACIÓN SEDE ATE CON EXCEL DIARIO
+  // =========================================================================
+  console.log("\n[TEST 21] Probando Horarios de Verano, Baja Lógica de Técnicos (Historial Intacto) y Sede Ate con Excel Diario...")
+
+  const {
+    getSummerScheduleConfig,
+    setSummerScheduleConfig,
+    resolveSummerShiftForDay,
+  } = await import("../src/lib/summer-schedule")
+  const {
+    isAteCampusName,
+    getDynamicTechnicianEntryForCampusFromSessions,
+  } = await import("../src/lib/daily-program-api")
+  const { deleteUserAction } = await import("../src/actions/users")
+
+  // 21.1 Horarios de Verano: L-V Intermedio 08:00-17:00, Sábados Intermedio 07:00-16:00, Domingos null
+  const prevSummer = await getSummerScheduleConfig(true)
+  const summerEnabledCfg = await setSummerScheduleConfig(true)
+  const monSummer = resolveSummerShiftForDay(1, summerEnabledCfg) // Lunes
+  const friSummer = resolveSummerShiftForDay(5, summerEnabledCfg) // Viernes
+  const satSummer = resolveSummerShiftForDay(6, summerEnabledCfg) // Sábado
+  const sunSummer = resolveSummerShiftForDay(0, summerEnabledCfg) // Domingo
+  await setSummerScheduleConfig(prevSummer.enabled) // Restaurar estado original
+
+  assert(
+    monSummer?.shift === Shift.INTERMEDIO &&
+      monSummer.expectedEntryTime === "08:00" &&
+      monSummer.expectedExitTime === "17:00" &&
+      friSummer?.expectedEntryTime === "08:00" &&
+      satSummer?.shift === Shift.INTERMEDIO &&
+      satSummer.expectedEntryTime === "07:00" &&
+      satSummer.expectedExitTime === "16:00" &&
+      sunSummer === null,
+    "Horario de Verano (Técnicos): Pasa a Intermedio L-V 08:00-17:00 y Sábados 07:00-16:00 respetando domingos"
+  )
+
+  // 21.2 Al eliminar un técnico del listado, desaparece de activos (isActive=false) pero conserva su historial de marcaciones
+  const tempTechDni = "99887766"
+  await prisma.attendanceRecord.deleteMany({ where: { user: { dni: tempTechDni } } })
+  await prisma.user.deleteMany({ where: { dni: tempTechDni } })
+
+  const tempTech = await prisma.user.create({
+    data: {
+      name: "Técnico Baja Temporal Prueba",
+      dni: tempTechDni,
+      role: Role.TECNICO,
+      defaultShift: Shift.MANANA,
+      isActive: true,
+    },
+  })
+  await prisma.attendanceRecord.create({
+    data: {
+      userId: tempTech.id,
+      type: "ENTRADA",
+      status: "A_TIEMPO",
+      timestamp: new Date("2026-06-15T08:00:00-05:00"),
+    },
+  })
+
+  const delRes = await deleteUserAction(tempTechDni)
+  const afterDelUser = await prisma.user.findUnique({ where: { dni: tempTechDni } })
+  const preservedRecsCount = await prisma.attendanceRecord.count({ where: { userId: tempTech.id } })
+
+  assert(
+    delRes.success === true &&
+      afterDelUser !== null &&
+      afterDelUser.isActive === false &&
+      preservedRecsCount === 1,
+    "Baja de Técnico sin Pérdida de Historial: Oculta al técnico del listado activo (isActive=false) preservando sus marcaciones"
+  )
+
+  // Limpiar técnico y marcación temporal de prueba
+  await prisma.attendanceRecord.deleteMany({ where: { userId: tempTech.id } })
+  await prisma.user.delete({ where: { id: tempTech.id } })
+
+  // 21.3 Validación dinámica del horario de ingreso en Sede Ate usando el Excel de programación diaria
+  const mockDailySessions: any[] = [
+    {
+      piso: "Piso 2",
+      ambiente: "CONSULTORIO ATE 1",
+      sesion: "[SCI] Simulación Ate",
+      courseName: "Simulación Clínica Integrada (SCI)",
+      campusName: "Campus Ate",
+      horaInicio: "09:00",
+      horaFin: "11:00",
+      startMinutes: 9 * 60,
+      endMinutes: 11 * 60,
+      docenteLider: "Docente Ate",
+      docentesColaboradores: "",
+      pacientesEstandarizados: "",
+    },
+    {
+      piso: "Piso 1",
+      ambiente: "CONSULTORIO ATE 2",
+      sesion: "MED_SBS",
+      courseName: "Semiología Basada en Simulación (SBS)",
+      campusName: "Campus Ate",
+      horaInicio: "11:00",
+      horaFin: "13:00",
+      startMinutes: 11 * 60,
+      endMinutes: 13 * 60,
+      docenteLider: "Docente Ate 2",
+      docentesColaboradores: "",
+      pacientesEstandarizados: "",
+    },
+    {
+      piso: "Piso 1",
+      ambiente: "SL02TA21: CONSULTORIO VILLA",
+      sesion: "MED_SBS",
+      courseName: "Semiología Basada en Simulación (SBS)",
+      campusName: "Campus Villa",
+      horaInicio: "07:00",
+      horaFin: "09:00",
+      startMinutes: 7 * 60,
+      endMinutes: 9 * 60,
+      docenteLider: "Docente Villa",
+      docentesColaboradores: "",
+      pacientesEstandarizados: "",
+    },
+  ]
+
+  const ateEntry = getDynamicTechnicianEntryForCampusFromSessions(mockDailySessions, "Campus Ate", 60)
+  const villaIgnored = getDynamicTechnicianEntryForCampusFromSessions(mockDailySessions, "Campus Villa", 60)
+  const ateEmpty = getDynamicTechnicianEntryForCampusFromSessions([], "Campus Ate", 60)
+
+  assert(
+    isAteCampusName("Campus Ate") === true &&
+      isAteCampusName("Campus Villa") === false &&
+      ateEntry.found === true &&
+      ateEntry.firstActivityTime === "09:00" &&
+      ateEntry.expectedEntryTime === "08:00" &&
+      villaIgnored.found === false &&
+      ateEmpty.found === false,
+    "Validación Dinámica Sede Ate (Excel Diario): Si 1ra actividad en Ate es 09:00, el ingreso técnico se ajusta a 08:00 (1h antes)"
+  )
+
   console.log("\n==================================================")
   console.log(`  RESUMEN DE PRUEBAS: ${passedTests} de ${totalTests} EXITOSAS`)
   console.log("==================================================")

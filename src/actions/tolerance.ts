@@ -439,3 +439,72 @@ export async function saveTechnicianCustomRuleAction(params: {
   }
 }
 
+/**
+ * Consulta si el Modo Horario de Verano para Técnicos está activo.
+ */
+export async function getSummerScheduleModeAction() {
+  try {
+    const { getSummerScheduleConfig } = await import("@/lib/summer-schedule")
+    const config = await getSummerScheduleConfig(true)
+    return { success: true, config }
+  } catch (error: any) {
+    return {
+      success: false,
+      config: {
+        enabled: false,
+        weekdayEntry: "08:00",
+        weekdayExit: "17:00",
+        saturdayEntry: "07:00",
+        saturdayExit: "16:00",
+      },
+    }
+  }
+}
+
+/**
+ * Activa o desactiva el Modo Horario de Verano para todos los técnicos:
+ * Lunes a Viernes: Intermedio 08:00 AM — 05:00 PM
+ * Sábados: Intermedio 07:00 AM — 04:00 PM
+ */
+export async function toggleSummerScheduleModeAction(enabled: boolean) {
+  try {
+    const session = await requireAdmin()
+    const { setSummerScheduleConfig } = await import("@/lib/summer-schedule")
+    const { invalidateAttendanceDirectoryCache } = await import("@/actions/attendance")
+
+    const config = await setSummerScheduleConfig(enabled)
+    await invalidateAttendanceDirectoryCache()
+
+    try {
+      const { recordAuditLog } = await import("@/lib/audit-log")
+      await recordAuditLog({
+        actorName: session.name,
+        actorDni: session.dni,
+        actorRole: session.role,
+        category: "SCHEDULES",
+        action: enabled
+          ? "Activación de Horario de Verano (Técnicos)"
+          : "Desactivación de Horario de Verano (Técnicos)",
+        details: enabled
+          ? "Todos los técnicos pasan a Turno Intermedio: L-V 08:00-17:00 y Sábados 07:00-16:00."
+          : "Se restauraron los horarios regulares de todos los técnicos.",
+      })
+    } catch {}
+
+    safeRevalidate()
+    return {
+      success: true,
+      config,
+      message: enabled
+        ? "☀️ Horario de Verano ACTIVADO: Técnicos en Intermedio L-V 8:00 AM — 5:00 PM y Sábados 7:00 AM — 4:00 PM."
+        : "Horario de Verano desactivado. Se restauraron los horarios regulares de los técnicos.",
+    }
+  } catch (error: any) {
+    console.error("[toggleSummerScheduleModeAction]", error)
+    return {
+      success: false,
+      message: error.message || "Error al cambiar el Modo Horario de Verano.",
+    }
+  }
+}
+

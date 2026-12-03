@@ -167,7 +167,9 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     shift: string
     expectedEntryTime: string
     expectedExitTime?: string
-    source: "SCHEDULE" | "DEFAULT_PROFILE"
+    source: "SCHEDULE" | "DEFAULT_PROFILE" | "SUMMER_SCHEDULE" | "ATE_DAILY_EXCEL"
+    summerLabel?: string
+    ateDynamicInfo?: { firstActivityTime?: string; firstActivityName?: string }
   } | null>(null)
   const [dailyProgram, setDailyProgram] = useState<UserDailyProgramSummary | null>(null)
   const [selectedShift, setSelectedShift] = useState<Shift | null>(null)
@@ -1792,12 +1794,24 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
                               Marcando: <LiveMarkingTimeSpan className="text-indigo-700" />
                             </p>
                             {technicianAssignment && (
-                              <p className="text-[11px] sm:text-xs font-semibold text-slate-600 mt-0.5">
-                                Turno {SHIFT_LABELS[technicianAssignment.shift] || technicianAssignment.shift}:{" "}
-                                <span className="font-bold text-slate-800">
-                                  {technicianAssignment.expectedEntryTime} — {technicianAssignment.expectedExitTime || "15:00"}
-                                </span>
-                              </p>
+                              <div className="mt-0.5 space-y-0.5">
+                                <p className="text-[11px] sm:text-xs font-semibold text-slate-600">
+                                  Turno {SHIFT_LABELS[technicianAssignment.shift] || technicianAssignment.shift}:{" "}
+                                  <span className="font-bold text-slate-800">
+                                    {technicianAssignment.expectedEntryTime} — {technicianAssignment.expectedExitTime || "15:00"}
+                                  </span>
+                                </p>
+                                {technicianAssignment.source === "ATE_DAILY_EXCEL" && technicianAssignment.ateDynamicInfo?.firstActivityTime && (
+                                  <p className="text-[10px] sm:text-[11px] font-bold text-blue-700">
+                                    📅 Excel diario Ate: 1ra actividad {technicianAssignment.ateDynamicInfo.firstActivityTime} → ingreso 1h antes ({technicianAssignment.expectedEntryTime})
+                                  </p>
+                                )}
+                                {technicianAssignment.source === "SUMMER_SCHEDULE" && (
+                                  <p className="text-[10px] sm:text-[11px] font-bold text-amber-700">
+                                    ☀️ {technicianAssignment.summerLabel || "Horario de Verano activo"}
+                                  </p>
+                                )}
+                              </div>
                             )}
                           </div>
                         </div>
@@ -1812,7 +1826,13 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
                               {technicianAssignment?.campusName || validatedUser.campusName || "Campus Villa"}
                             </p>
                             <p className="text-[11px] sm:text-xs font-medium text-slate-500 mt-0.5">
-                              {technicianAssignment?.source === "SCHEDULE" ? "Según cronograma del día" : "Sede base asignada"}
+                              {technicianAssignment?.source === "ATE_DAILY_EXCEL"
+                                ? "Horario validado con Excel de programación"
+                                : technicianAssignment?.source === "SUMMER_SCHEDULE"
+                                ? "Modo Horario de Verano"
+                                : technicianAssignment?.source === "SCHEDULE"
+                                ? "Según cronograma del día"
+                                : "Sede base asignada"}
                             </p>
                           </div>
                         </div>

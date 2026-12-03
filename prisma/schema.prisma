@@ -73,6 +73,9 @@ model User {
   // Requerir cambio de contraseña al primer inicio
   mustChangePassword  Boolean              @default(false)
 
+  // Estado activo en listados operativos (false = dado de baja conservando historial de marcaciones)
+  isActive            Boolean              @default(true)
+
   records             AttendanceRecord[]
   technicianSchedules TechnicianSchedule[]
   

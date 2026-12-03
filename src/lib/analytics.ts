@@ -61,6 +61,7 @@ export async function computeAnalytics({
     prisma.user.groupBy({
       by: ["role"],
       where: {
+        isActive: true,
         role: roleFilter ? roleFilter : { in: ["DOCENTE", "TECNICO", "PACIENTE_SIMULADO"] },
         ...(campusId ? { campusId } : {}),
       },
