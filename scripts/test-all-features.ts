@@ -1481,13 +1481,14 @@ async function main() {
   )
 
   // =========================================================================
-  // 19. BLOQUEO ANTI-SUPLANTACIÓN: VINCULACIÓN CELULAR <-> DNI SIN COLISIÓN EN IPHONE / ANDROID
+  // 19. TOKEN ÚNICO LOCAL ACTIVADO POR DNI (v3): CERO CRUCE EN IPHONES Y ANDROIDS IGUALES
   // =========================================================================
-  console.log("\n[TEST 19] Probando Vinculación Exclusiva Celular <-> DNI sin Colisión entre iPhones o Androids Iguales...")
+  console.log("\n[TEST 19] Probando Token Único Local Activado por DNI (v3) sin Colisión entre iPhones o Androids Iguales...")
 
   const {
-    verifyAndBindDeviceForUser,
-    findBindingForDevice,
+    activateOrVerifyDeviceTokenForUser,
+    verifyLocalDeviceToken,
+    checkDniEligibilityForDevice,
     unbindDeviceForDni,
   } = await import("../src/lib/device-binding")
 
@@ -1496,130 +1497,85 @@ async function main() {
   await unbindDeviceForDni(testDniA)
   await unbindDeviceForDni(testDniB)
 
-  // iPhone 1 (ej. Luis Capitán - Safari, IOS|390x844@3)
-  const iphoneLuisFp = {
-    deviceToken: "dev_test_iphone_luis_token",
-    coreHardwareId: "chw_same_ios_390x844",
-    extendedHardwareId: "ehw_same_ios_apple_gpu",
-    deviceModel: "IPHONE",
-    screenProfile: "IOS|390x844@3",
-    isStandalonePwa: false,
-  }
-
-  // iPhone 1 de Luis Capitán al instalar el aplicativo en su pantalla de inicio ("Agregar a inicio" -> display-mode: standalone)
-  const iphoneLuisInstalledAppFp = {
-    deviceToken: "dev_test_iphone_luis_pwa_token",
-    coreHardwareId: "chw_same_ios_390x844",
-    extendedHardwareId: "ehw_same_ios_apple_gpu",
-    deviceModel: "IPHONE",
-    screenProfile: "IOS|390x844@3",
-    isStandalonePwa: true,
-  }
-
-  // iPhone 2 COMPLETAMENTE DIFERENTE (ej. Leo Gómez - mismo modelo de iPhone IOS|390x844@3 y misma IP de Wi-Fi de sede)
-  const iphoneLeoFp = {
-    deviceToken: "dev_test_iphone_leo_token",
-    coreHardwareId: "chw_same_ios_390x844",       // Idéntico hardware reportado por iOS
-    extendedHardwareId: "ehw_same_ios_apple_gpu", // Idéntica GPU reportada por iOS
-    deviceModel: "IPHONE",
-    screenProfile: "IOS|390x844@3",
-    isStandalonePwa: false,
-  }
-
-  // 19.1 Luis Capitán registra su DNI en su iPhone 1
-  const bindLuisRes = await verifyAndBindDeviceForUser({
+  // 19.1 Luis Capitán usa su DNI como código único para activar el token en su iPhone 1
+  const activateLuis = await activateOrVerifyDeviceTokenForUser({
     dni: testDniA,
     userId: "user_test_a",
     userName: "Luis Capitán (Prueba)",
     role: "PACIENTE_SIMULADO",
-    fingerprint: iphoneLuisFp,
-    clientIp: "170.254.233.128",
+    localToken: null,
+    isDesktopDevice: false,
   })
+  const luisLocalToken = activateLuis.activationToken || ""
   assert(
-    bindLuisRes.allowed === true && bindLuisRes.boundDni === testDniA,
-    "Vinculación Inicial: El iPhone de Luis queda vinculado exitosamente a su DNI"
+    activateLuis.allowed === true &&
+      luisLocalToken.startsWith("tk_v3_") &&
+      activateLuis.boundDni === testDniA,
+    "Activación Inicial por DNI: Emite un token criptográfico único local (tk_v3_...) para el celular de Luis"
   )
 
-  // 19.2 Cuando Leo Gómez abre el link en SU propio iPhone (mismo modelo IOS|390x844@3 y misma red), NO aparece el DNI de Luis Capitán
-  const lookupOnLeoIphone = await findBindingForDevice(
-    iphoneLeoFp,
-    "170.254.233.128"
-  )
-  const bindLeoRes = await verifyAndBindDeviceForUser({
+  // 19.2 Cuando Leo Gómez abre el link en SU propio iPhone idéntico (sin token local), el servidor NO devuelve el DNI de Luis y permite activar el DNI de Leo
+  const lookupWithoutToken = await verifyLocalDeviceToken(null)
+  const activateLeo = await activateOrVerifyDeviceTokenForUser({
     dni: testDniB,
     userId: "user_test_b",
     userName: "Leo Gómez (Prueba)",
     role: "PACIENTE_SIMULADO",
-    fingerprint: iphoneLeoFp,
-    clientIp: "170.254.233.128",
+    localToken: null,
+    isDesktopDevice: false,
   })
+  const leoLocalToken = activateLeo.activationToken || ""
   assert(
-    lookupOnLeoIphone === null &&
-      bindLeoRes.allowed === true &&
-      bindLeoRes.boundDni === testDniB,
-    "Cero Cruce entre iPhones/Androids Iguales: El teléfono de Leo Gómez NO muestra el DNI de Luis Capitán y permite vincular el DNI de Leo"
+    lookupWithoutToken === null &&
+      activateLeo.allowed === true &&
+      leoLocalToken.startsWith("tk_v3_") &&
+      leoLocalToken !== luisLocalToken &&
+      activateLeo.boundDni === testDniB,
+    "Cero Cruce entre Equipos de Iguales Especificaciones: El iPhone de Leo NO muestra el DNI de Luis y activa su propio token único independiente"
   )
 
-  // 19.3 Si Luis intenta colocar el DNI de Leo desde el iPhone de Luis, el sistema lo BLOQUEA
-  const attemptSecondDniOnSamePhone = await verifyAndBindDeviceForUser({
+  // 19.3 Verificar token local guardado en el iPhone de Luis -> identifica estrictamente a Luis
+  const verifiedLuis = await verifyLocalDeviceToken(luisLocalToken)
+  assert(
+    verifiedLuis !== null && verifiedLuis.dni === testDniA,
+    "Verificación de Token Local: Al abrir la app en el celular de Luis, su token local identifica exclusivamente a Luis"
+  )
+
+  // 19.4 Si Luis intenta ingresar el DNI de Leo en el iPhone de Luis (usando su token local), el sistema lo BLOQUEA
+  const attemptOtherDniOnLuisPhone = await checkDniEligibilityForDevice({
     dni: testDniB,
-    userId: "user_test_b",
-    userName: "Leo Gómez (Prueba)",
-    role: "PACIENTE_SIMULADO",
-    fingerprint: iphoneLuisFp,
-    clientIp: "170.254.233.128",
+    localToken: luisLocalToken,
+    isDesktopDevice: false,
   })
   assert(
-    attemptSecondDniOnSamePhone.allowed === false &&
-      attemptSecondDniOnSamePhone.code === "DEVICE_BOUND_TO_OTHER_DNI" &&
-      attemptSecondDniOnSamePhone.boundDni === testDniA,
-    "Bloqueo de 2 DNIs en el Mismo Celular: Impide ingresar el DNI de otro compañero en un teléfono ya vinculado"
+    attemptOtherDniOnLuisPhone.allowed === false &&
+      attemptOtherDniOnLuisPhone.code === "DEVICE_BOUND_TO_OTHER_DNI" &&
+      attemptOtherDniOnLuisPhone.boundDni === testDniA,
+    "Bloqueo de 2 DNIs en el Mismo Celular: El token local de Luis impide colocar el DNI de otro compañero"
   )
 
-  // 19.4 Si un tercer teléfono intenta usar el DNI ya vinculado de Luis Capitán, el sistema lo BLOQUEA
-  const phone3Fp = {
-    deviceToken: "dev_test_phone3_token",
-    coreHardwareId: "chw_test_phone3",
-    extendedHardwareId: "ehw_test_phone3",
-    deviceModel: "REDMI-NOTE-12",
-    screenProfile: "ANDROID|393x873@2.75",
-    isStandalonePwa: false,
-  }
-  const attemptShareDniOnPhone3 = await verifyAndBindDeviceForUser({
+  // 19.5 Si un tercer celular (sin token local) intenta activar el DNI de Luis (que ya fue activado), el sistema lo BLOQUEA
+  const attemptReuseLuisDniOnPhone3 = await activateOrVerifyDeviceTokenForUser({
     dni: testDniA,
     userId: "user_test_a",
     userName: "Luis Capitán (Prueba)",
     role: "PACIENTE_SIMULADO",
-    fingerprint: phone3Fp,
-    clientIp: "190.235.10.99",
+    localToken: null,
+    isDesktopDevice: false,
   })
   assert(
-    attemptShareDniOnPhone3.allowed === false &&
-      attemptShareDniOnPhone3.code === "DNI_BOUND_TO_OTHER_DEVICE",
-    "Bloqueo de DNI Compartido: Impide que el DNI vinculado al Celular 1 sea utilizado desde el celular de otro compañero"
+    attemptReuseLuisDniOnPhone3.allowed === false &&
+      attemptReuseLuisDniOnPhone3.code === "DNI_BOUND_TO_OTHER_DEVICE",
+    "Bloqueo de DNI Compartido: Impide activar el DNI de Luis en otro celular de iguales o distintas especificaciones"
   )
 
-  // 19.5 En iPhone (iOS), si Luis instaló el aplicativo en su pantalla de inicio ("Agregar a inicio" -> standalone PWA), le permite vincular su propio DNI al ícono instalado
-  const bindLuisPwaRes = await verifyAndBindDeviceForUser({
-    dni: testDniA,
-    userId: "user_test_a",
-    userName: "Luis Capitán (Prueba)",
-    role: "PACIENTE_SIMULADO",
-    fingerprint: iphoneLuisInstalledAppFp,
-    clientIp: "170.254.233.128",
-  })
-  assert(
-    bindLuisPwaRes.allowed === true && bindLuisPwaRes.boundDni === testDniA,
-    "Soporte PWA en iPhone (Agregar a inicio): Permite al titular usar su propio DNI dentro del aplicativo instalado en su pantalla de inicio"
-  )
-
-  // 19.6 El Administrador puede liberar el vínculo si el colaborador cambia de teléfono
+  // 19.6 El Administrador puede liberar el token si el colaborador cambia de teléfono
   const unboundOk = await unbindDeviceForDni(testDniA)
   await unbindDeviceForDni(testDniB)
-  const afterUnbind = await findBindingForDevice(iphoneLuisFp)
+  const afterUnbind = await verifyLocalDeviceToken(luisLocalToken)
   assert(
     unboundOk === true && afterUnbind === null,
-    "Liberación Admin: Permite al Administrador desvincular el equipo si el colaborador renueva su teléfono"
+    "Liberación Admin: Al revocar el token, el celular anterior queda desactivado y el colaborador puede activar su nuevo equipo"
   )
 
   // =========================================================================

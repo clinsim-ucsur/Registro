@@ -14,14 +14,16 @@ import {
   authorizeKioskWithOneTimeCodeAction,
   revokeKioskDeviceAction,
   resolveDeviceBindingAction,
+  activateDeviceWithDniAction,
 } from "@/actions/attendance"
-import type { DeviceFingerprintPayload } from "@/lib/device-binding"
 import {
-  getClientDeviceFingerprint,
-  getLocalBoundDni,
-  saveLocalBoundDni,
+  getLocalActivationToken,
+  getLocalActivatedDni,
+  saveLocalActivationToken,
   clearLocalDeviceBindingCache,
-  purgeLegacyContaminatedDniCache,
+  purgeLegacyDeviceStorage,
+  getClientDeviceTokenPayload,
+  detectIsDesktopDevice,
 } from "@/lib/device-fingerprint-client"
 import {
   resolveUserModulesState,
@@ -192,13 +194,14 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
   const [kioskCampusSelect, setKioskCampusSelect] = useState("Campus Villa")
   const [isAuthorizingKiosk, setIsAuthorizingKiosk] = useState(false)
 
-  // DNI vinculado exclusivamente al celular/equipo personal (Bloqueo Anti-Suplantación)
+  // Token único local activado por DNI en el celular (v3: cero cruces entre equipos de iguales especificaciones)
   const [rememberDniOnDevice, setRememberDniOnDevice] = useState(true)
   const [hasRememberedDni, setHasRememberedDni] = useState(false)
   const [boundDni, setBoundDni] = useState<string | null>(null)
   const [boundUserName, setBoundUserName] = useState<string | null>(null)
   const [isCheckingDeviceBinding, setIsCheckingDeviceBinding] = useState(true)
-  const deviceFingerprintRef = useRef<DeviceFingerprintPayload | null>(null)
+  const [isActivatingDevice, setIsActivatingDevice] = useState(false)
+  const localTokenRef = useRef<string | null>(null)
 
   // GPS pre-cargado en segundo plano para celulares (0ms de espera al tocar Marcar)
   const cachedLocationRef = useRef<{ lat: number; lng: number; accuracy: number; timestamp: number } | null>(null)
@@ -252,27 +255,42 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       setMobileAlarmOnboarded(onboarded || alreadyGranted)
     } catch {}
 
-    // Limpiar cualquier caché heredada de la versión v1 que pudo haberse contaminado entre modelos similares de iPhone/Android
-    purgeLegacyContaminatedDniCache()
-
-    const localBoundV2 = getLocalBoundDni()
-    // Solo pre-cargar desde memoria local antes de consultar al servidor si el teléfono está sin conexión a internet
-    if (localBoundV2 && typeof navigator !== "undefined" && !navigator.onLine) {
-      setBoundDni(localBoundV2)
-      setHasRememberedDni(true)
-      form.setValue("dni", localBoundV2)
-    }
+    // Purgar cualquier clave heredada de v1/v2 que pudo haber mostrado el DNI de otro usuario
+    purgeLegacyDeviceStorage()
 
     let active = true
     void (async () => {
       try {
-        const fp = await getClientDeviceFingerprint()
-        deviceFingerprintRef.current = fp
-        const serverBinding = await resolveDeviceBindingAction(fp)
+        const localToken = await getLocalActivationToken()
+        if (!active) return
+
+        if (!localToken) {
+          // Este equipo NO tiene token local activado -> casilla limpia y lista para que el dueño active su propio DNI
+          localTokenRef.current = null
+          setBoundDni(null)
+          setBoundUserName(null)
+          setHasRememberedDni(false)
+          setIsCheckingDeviceBinding(false)
+          return
+        }
+
+        localTokenRef.current = localToken
+        const localDni = getLocalActivatedDni()
+
+        if (typeof navigator !== "undefined" && !navigator.onLine && localDni) {
+          setBoundDni(localDni)
+          setHasRememberedDni(true)
+          form.setValue("dni", localDni)
+          setIsCheckingDeviceBinding(false)
+          return
+        }
+
+        // Verificar en el servidor a qué DNI pertenece estrictamente ESTE token local
+        const serverBinding = await resolveDeviceBindingAction(localToken)
         if (!active) return
 
         if (serverBinding.bound && serverBinding.dni) {
-          saveLocalBoundDni(serverBinding.dni)
+          saveLocalActivationToken(localToken, serverBinding.dni)
           setBoundDni(serverBinding.dni)
           setBoundUserName(serverBinding.userName || null)
           setHasRememberedDni(true)
@@ -280,9 +298,9 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
             form.setValue("dni", serverBinding.dni)
           }
         } else {
-          // Este dispositivo (deviceToken único) NO tiene ningún DNI vinculado en el servidor:
-          // limpiar cualquier rastro local y dejar la casilla libre para que el dueño registre su propio DNI
+          // Token revocado por el Administrador o inválido -> limpiar en local y dejar libre para activar de nuevo
           clearLocalDeviceBindingCache()
+          localTokenRef.current = null
           setBoundDni(null)
           setBoundUserName(null)
           setHasRememberedDni(false)
@@ -291,12 +309,12 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
           }
         }
       } catch {
-        // Si hay corte de red, usar el vínculo v2 verificado previamente en este dispositivo
-        if (active && localBoundV2) {
-          setBoundDni(localBoundV2)
+        const localDni = getLocalActivatedDni()
+        if (active && localDni && localTokenRef.current) {
+          setBoundDni(localDni)
           setHasRememberedDni(true)
-          if (form.getValues("dni") !== localBoundV2) {
-            form.setValue("dni", localBoundV2)
+          if (form.getValues("dni") !== localDni) {
+            form.setValue("dni", localDni)
           }
         }
       } finally {
@@ -603,15 +621,17 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
   }, [watchDni, boundDni, kioskConfig])
 
   const applyValidationResult = (res: any, dni: string) => {
-    // Si el servidor detecta que este equipo físico ya está vinculado a OTRO DNI (ej. abrió otro navegador intentando poner otro DNI)
+    // Si este celular ya tiene un token local activado para OTRO DNI
     if (res?.isDeviceLockedToOtherDni && res?.boundDni) {
-      saveLocalBoundDni(res.boundDni)
+      if (localTokenRef.current) {
+        saveLocalActivationToken(localTokenRef.current, res.boundDni)
+      }
       setBoundDni(res.boundDni)
       setBoundUserName(res.boundUserName || null)
       setHasRememberedDni(true)
       toast.error(
         res.message ||
-          `🔒 Este equipo ya está vinculado al DNI ${res.boundDni}. No se permite colocar otro DNI.`,
+          `🔒 Este celular ya tiene activado el token del DNI ${res.boundDni}. No se permite colocar otro DNI.`,
         { duration: 7000 }
       )
       if (form.getValues("dni") !== res.boundDni) {
@@ -620,7 +640,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       return
     }
 
-    // Si el DNI ingresado ya pertenece al celular de otro compañero
+    // Si el DNI ingresado ya fue activado en OTRO celular
     if (res?.isDniBoundToOtherDevice) {
       setValidatedUser(null)
       setTodayLastRecord(null)
@@ -630,7 +650,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       setSelectedShift(null)
       toast.error(
         res.message ||
-          "🔒 El DNI ingresado ya está vinculado al teléfono de otro colaborador. No puede marcar desde este equipo.",
+          "🔒 El DNI ingresado ya fue activado en el teléfono personal de su titular. No puede usarlo desde este equipo.",
         { duration: 8000 }
       )
       form.reset({ dni: "" })
@@ -639,15 +659,6 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
 
     if (res.success && res.user) {
       setValidatedUser(res.user)
-
-      // En cualquier celular/dispositivo personal (!kioskConfig), vincular y bloquear el DNI en este equipo
-      if (!kioskConfig && typeof window !== "undefined") {
-        const lockedDni = res.boundDni || dni
-        saveLocalBoundDni(lockedDni)
-        setBoundDni(lockedDni)
-        setBoundUserName(res.user.name)
-        setHasRememberedDni(true)
-      }
 
       if (res.user.role === Role.TECNICO && res.technicianAssignment) {
         setTechnicianAssignment(res.technicianAssignment)
@@ -667,12 +678,6 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       setTodayRecords(Array.isArray(res.todayRecords) ? res.todayRecords : [])
       setConnectionError(false)
     } else {
-      // Si el usuario está en día de descanso o comisión pero el equipo quedó vinculado a su DNI válido
-      if (!kioskConfig && res?.boundDni) {
-        saveLocalBoundDni(res.boundDni)
-        setBoundDni(res.boundDni)
-        setHasRememberedDni(true)
-      }
       setValidatedUser(null)
       setTodayLastRecord(null)
       setTodayRecords([])
@@ -687,11 +692,41 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     }
   }
 
+  const handleActivateDeviceWithDni = async () => {
+    const cleanDni = (form.getValues("dni") || "").trim()
+    if (!/^\d{8}$/.test(cleanDni) || kioskConfig) return
+    setIsActivatingDevice(true)
+    try {
+      const payload = await getClientDeviceTokenPayload()
+      const res = await activateDeviceWithDniAction({
+        dni: cleanDni,
+        localToken: payload.localToken,
+        isDesktopDevice: payload.isDesktopDevice,
+      })
+      if (res.success && res.activationToken && res.dni) {
+        saveLocalActivationToken(res.activationToken, res.dni)
+        localTokenRef.current = res.activationToken
+        setBoundDni(res.dni)
+        setBoundUserName(res.userName || validatedUser?.name || null)
+        setHasRememberedDni(true)
+        toast.success(res.message, { duration: 6000 })
+      } else if (res.success) {
+        toast.success(res.message)
+      } else {
+        toast.error(res.message, { duration: 7000 })
+      }
+    } catch {
+      toast.error("Error de conexión al activar el token en este celular.")
+    } finally {
+      setIsActivatingDevice(false)
+    }
+  }
+
   const validateDni = async (dni: string, retryAttempts = 1, forceFreshExcel = false) => {
     if (!kioskConfig && boundDni && dni !== boundDni) {
       form.setValue("dni", boundDni)
       toast.error(
-        `🔒 Este equipo está vinculado exclusivamente al DNI ${boundDni}. No se permite colocar otro DNI.`
+        `🔒 Este celular está activado exclusivamente para el DNI ${boundDni}. No se permite colocar otro DNI.`
       )
       return
     }
@@ -710,7 +745,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       return
     }
 
-    // Resolución instantánea (0ms) desde memoria local cuando es Kiosco o cuando el DNI ya fue verificado y vinculado a este equipo
+    // Resolución instantánea (0ms) desde memoria local cuando es Kiosco o cuando el DNI ya tiene token activado en este equipo
     const canUseFastDirectoryCache =
       Boolean(kioskConfig) || (Boolean(boundDni) && boundDni === dni)
 
@@ -720,19 +755,13 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
       setConnectionError(false)
       applyValidationResult(cachedHit, dni)
 
-      // Si es Docente o Paciente Simulado (o equipo personal verificando vínculo), sincronizar en segundo plano con el servidor
       const hitRole = cachedHit?.user?.role
-      if (!kioskConfig || hitRole === Role.DOCENTE || hitRole === Role.PACIENTE_SIMULADO) {
-        if (hitRole === Role.DOCENTE || hitRole === Role.PACIENTE_SIMULADO) {
-          setIsRefreshingSchedule(true)
-        }
+      if (hitRole === Role.DOCENTE || hitRole === Role.PACIENTE_SIMULADO) {
+        setIsRefreshingSchedule(true)
         void (async () => {
           try {
-            const fp = !kioskConfig
-              ? deviceFingerprintRef.current || (await getClientDeviceFingerprint())
-              : null
-            if (fp) deviceFingerprintRef.current = fp
-            const freshRes = await validateUserAction(dni, undefined, true, fp)
+            const payload = !kioskConfig ? await getClientDeviceTokenPayload() : null
+            const freshRes = await validateUserAction(dni, undefined, true, payload)
             if (freshRes?.isDeviceLockedToOtherDni || freshRes?.isDniBoundToOtherDevice) {
               applyValidationResult(freshRes, dni)
               return
@@ -764,10 +793,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     setConnectionError(false)
 
     try {
-      const fp = !kioskConfig
-        ? deviceFingerprintRef.current || (await getClientDeviceFingerprint())
-        : null
-      if (fp) deviceFingerprintRef.current = fp
+      const payload = !kioskConfig ? await getClientDeviceTokenPayload() : null
 
       // En PC Kiosco, si la precarga inicial del directorio ya está en vuelo, esperar hasta 700ms para reutilizarla
       if (kioskConfig && !forceFreshExcel && warmDirectoryPromiseRef.current && !directoryRef.current) {
@@ -787,7 +813,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
 
       for (let attempt = 0; attempt <= retryAttempts; attempt++) {
         try {
-          res = await validateUserAction(dni, undefined, true, fp)
+          res = await validateUserAction(dni, undefined, true, payload)
           break
         } catch (err) {
           lastError = err
@@ -827,8 +853,8 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     }
     setIsAuthorizingKiosk(true)
     try {
-      const fp = deviceFingerprintRef.current || (await getClientDeviceFingerprint())
-      const res = await authorizeKioskWithOneTimeCodeAction(cleanCode, kioskCampusSelect, fp)
+      const localTok = localTokenRef.current || (await getLocalActivationToken())
+      const res = await authorizeKioskWithOneTimeCodeAction(cleanCode, kioskCampusSelect, localTok)
       if (res.success && res.kioskToken && res.campusName) {
         const cfg: KioskConfig = {
           token: res.kioskToken,
@@ -837,6 +863,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
         }
         localStorage.setItem(KIOSK_STORAGE_KEY, JSON.stringify(cfg))
         clearLocalDeviceBindingCache()
+        localTokenRef.current = null
         setKioskConfig(cfg)
         setBoundDni(null)
         setBoundUserName(null)
@@ -864,12 +891,12 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     }
     setIsAuthorizingKiosk(true)
     try {
-      const fp = deviceFingerprintRef.current || (await getClientDeviceFingerprint())
+      const localTok = localTokenRef.current || (await getLocalActivationToken())
       const res = await authorizeKioskDeviceAction({
         adminUser: kioskAdminUser,
         adminPass: kioskAdminPass,
         campusName: kioskCampusSelect,
-        deviceFingerprint: fp,
+        localToken: localTok,
       })
       if (res.success && res.kioskToken) {
         const cfg: KioskConfig = {
@@ -879,6 +906,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
         }
         localStorage.setItem(KIOSK_STORAGE_KEY, JSON.stringify(cfg))
         clearLocalDeviceBindingCache()
+        localTokenRef.current = null
         setKioskConfig(cfg)
         setBoundDni(null)
         setBoundUserName(null)
@@ -1213,9 +1241,7 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
     // Persistir en segundo plano sin hacer esperar al colaborador
     void (async () => {
       try {
-        const fp = !isKioskAuthorized
-          ? deviceFingerprintRef.current || (await getClientDeviceFingerprint())
-          : null
+        const devicePayload = !isKioskAuthorized ? await getClientDeviceTokenPayload() : null
         const res = await registerAttendanceAction({
           userId: currentUser.id,
           role: detectedRole,
@@ -1225,12 +1251,21 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
           courseId: resolvedCourse,
           expectedEntryTime: resolvedExpectedEntry,
           kioskToken: kioskConfig?.token,
-          deviceFingerprint: fp,
+          devicePayload,
           clientTimestamp: new Date(),
           location,
           isOfflineSync: false,
         })
-        if (!res.success) {
+        if (res.success) {
+          // Si el servidor emitió un token único de activación para este celular, guardarlo en local y bloquear el DNI
+          if ((res as any).activationToken && (res as any).boundDni && !isKioskAuthorized) {
+            saveLocalActivationToken((res as any).activationToken, (res as any).boundDni)
+            localTokenRef.current = (res as any).activationToken
+            setBoundDni((res as any).boundDni)
+            setBoundUserName(currentUser.name)
+            setHasRememberedDni(true)
+          }
+        } else {
           if (directoryRef.current && directoryRef.current[data.dni]) {
             directoryRef.current[data.dni] = {
               ...directoryRef.current[data.dni],
@@ -1241,7 +1276,9 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
           setTodayLastRecord(previousLastRecord)
           setTodayRecords(previousTodayRecords)
           if ((res as any).isDeviceLockedToOtherDni && (res as any).boundDni) {
-            saveLocalBoundDni((res as any).boundDni)
+            if (localTokenRef.current) {
+              saveLocalActivationToken(localTokenRef.current, (res as any).boundDni)
+            }
             setBoundDni((res as any).boundDni)
             form.setValue("dni", (res as any).boundDni)
           }
@@ -1675,6 +1712,31 @@ export default function AttendanceForm({ campuses: propCampuses }: AttendanceFor
                         {roleMeta.label}
                       </span>
                     </div>
+
+                    {/* Aviso de activación por Token Único Local (solo la 1ra vez en celulares antes de quedar activado) */}
+                    {!kioskConfig && !boundDni && !detectIsDesktopDevice() && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200 text-[11px] sm:text-xs">
+                        <div className="flex items-center gap-2 text-amber-900 font-semibold">
+                          <Lock size={13} className="text-amber-700 shrink-0" />
+                          <span>
+                            Verifique que sea su nombre. Al marcar asistencia, su DNI activará un <strong>token único local</strong> en este celular.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isActivatingDevice}
+                          onClick={handleActivateDeviceWithDni}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-black text-[11px] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          {isActivatingDevice ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Lock size={11} />
+                          )}
+                          Activar este celular
+                        </button>
+                      </div>
+                    )}
 
                     {/* CASO 1: Resumen para TÉCNICOS (Quién marca, Hora que marca / turno y Sede) */}
                     {validatedUser.role === Role.TECNICO && (

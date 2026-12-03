@@ -7,12 +7,13 @@ import prisma from "@/lib/prisma"
 import { limaDayOfWeek } from "@/lib/timezone"
 import { validateHybridLocation } from "@/lib/geofence"
 import {
-  findBindingForDevice,
-  verifyAndBindDeviceForUser,
+  verifyLocalDeviceToken,
+  checkDniEligibilityForDevice,
+  activateOrVerifyDeviceTokenForUser,
   unbindDeviceForDni,
-  unbindDeviceByFingerprint,
+  unbindDeviceByLocalToken,
   getAllDeviceBindings,
-  type DeviceFingerprintPayload,
+  type DeviceTokenPayload,
 } from "@/lib/device-binding"
 import { DEFAULT_SHIFT_TIMES } from "@/lib/schedule-constants"
 import {
@@ -338,10 +339,12 @@ async function getRequestClientIp(): Promise<string | undefined> {
 }
 
 /**
- * Consulta si el equipo físico actual ya tiene un DNI vinculado (incluso si se abre desde otro navegador en el mismo equipo).
+ * Verifica el token único guardado localmente en el celular para identificar
+ * al único colaborador activado en este dispositivo.
+ * Si el celular no tiene token local (o fue revocado por un Admin), retorna { bound: false }.
  */
 export async function resolveDeviceBindingAction(
-  fingerprint: DeviceFingerprintPayload
+  localToken?: string | null
 ): Promise<{
   bound: boolean
   dni?: string
@@ -349,8 +352,10 @@ export async function resolveDeviceBindingAction(
   role?: string
 }> {
   try {
-    const clientIp = await getRequestClientIp()
-    const entry = await findBindingForDevice(fingerprint, clientIp)
+    if (!localToken) {
+      return { bound: false }
+    }
+    const entry = await verifyLocalDeviceToken(localToken)
     if (!entry) {
       return { bound: false }
     }
@@ -363,6 +368,68 @@ export async function resolveDeviceBindingAction(
   } catch (err) {
     console.error("[resolveDeviceBindingAction] Error:", err)
     return { bound: false }
+  }
+}
+
+/**
+ * Usa el DNI del colaborador como código único de activación para emitir un token único local (`tk_v3_...`)
+ * y vincularlo exclusivamente a su celular.
+ */
+export async function activateDeviceWithDniAction(params: {
+  dni: string
+  localToken?: string | null
+  isDesktopDevice?: boolean
+}): Promise<{
+  success: boolean
+  activationToken?: string
+  dni?: string
+  userName?: string
+  message: string
+}> {
+  try {
+    const cleanDni = (params.dni || "").trim()
+    if (!/^\d{8}$/.test(cleanDni)) {
+      return { success: false, message: "Ingrese un DNI válido de 8 dígitos." }
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { dni: cleanDni },
+      select: { id: true, name: true, dni: true, role: true },
+    })
+    if (!user) {
+      return { success: false, message: "El DNI ingresado no se encuentra registrado en el sistema." }
+    }
+
+    const res = await activateOrVerifyDeviceTokenForUser({
+      dni: user.dni,
+      userId: user.id,
+      userName: user.name,
+      role: user.role,
+      localToken: params.localToken,
+      isDesktopDevice: params.isDesktopDevice,
+    })
+
+    if (!res.allowed) {
+      return {
+        success: false,
+        dni: res.boundDni,
+        userName: res.boundUserName,
+        message: res.message || "No se pudo activar este dispositivo con el DNI ingresado.",
+      }
+    }
+
+    return {
+      success: true,
+      activationToken: res.activationToken,
+      dni: user.dni,
+      userName: user.name,
+      message: res.activationToken
+        ? `🔒 Token activado en este celular exclusivamente para ${user.name} (DNI: ${user.dni}).`
+        : `✓ DNI verificado correctamente para ${user.name}.`,
+    }
+  } catch (err) {
+    console.error("[activateDeviceWithDniAction] Error:", err)
+    return { success: false, message: "Error al activar el token en el dispositivo." }
   }
 }
 
@@ -410,22 +477,26 @@ export async function validateUserAction(
   dni: string,
   roleOverride?: Role,
   forceFreshProgram = false,
-  deviceFingerprint?: DeviceFingerprintPayload | null
+  devicePayload?: DeviceTokenPayload | null
 ) {
   try {
     const cleanDni = dni.trim()
-    const clientIp = deviceFingerprint ? await getRequestClientIp() : undefined
 
-    // 0. Si viene desde un celular/equipo personal (no Kiosco), verificar primero si este equipo ya pertenece a otro DNI
-    if (deviceFingerprint) {
-      const existingDeviceOwner = await findBindingForDevice(deviceFingerprint, clientIp)
-      if (existingDeviceOwner && existingDeviceOwner.dni !== cleanDni) {
+    // 0. Solo verificar (sin auto-activar al digitar) si este celular ya tiene token de OTRO DNI o si este DNI ya fue activado en OTRO celular
+    if (devicePayload) {
+      const eligibility = await checkDniEligibilityForDevice({
+        dni: cleanDni,
+        localToken: devicePayload.localToken,
+        isDesktopDevice: devicePayload.isDesktopDevice,
+      })
+      if (!eligibility.allowed) {
         return {
           success: false,
-          isDeviceLockedToOtherDni: true,
-          boundDni: existingDeviceOwner.dni,
-          boundUserName: existingDeviceOwner.userName,
-          message: `🔒 Este equipo ya está registrado a nombre de ${existingDeviceOwner.userName} (DNI: ${existingDeviceOwner.dni}). No se permite colocar otro DNI desde este dispositivo.`,
+          isDeviceLockedToOtherDni: eligibility.code === "DEVICE_BOUND_TO_OTHER_DNI",
+          isDniBoundToOtherDevice: eligibility.code === "DNI_BOUND_TO_OTHER_DEVICE",
+          boundDni: eligibility.boundDni,
+          boundUserName: eligibility.boundUserName,
+          message: eligibility.message,
         }
       }
     }
@@ -437,32 +508,12 @@ export async function validateUserAction(
       }
       const hit = cachedDirectory.data[cleanDni]
       if (hit) {
-        if (deviceFingerprint && hit.user) {
-          const bindRes = await verifyAndBindDeviceForUser({
-            dni: cleanDni,
-            userId: hit.user.id,
-            userName: hit.user.name,
-            role: hit.user.role,
-            fingerprint: deviceFingerprint,
-            clientIp,
-          })
-          if (!bindRes.allowed) {
-            return {
-              success: false,
-              isDeviceLockedToOtherDni: bindRes.code === "DEVICE_BOUND_TO_OTHER_DNI",
-              isDniBoundToOtherDevice: bindRes.code === "DNI_BOUND_TO_OTHER_DEVICE",
-              boundDni: bindRes.boundDni,
-              boundUserName: bindRes.boundUserName,
-              message: bindRes.message,
-            }
-          }
-        }
         if (!forceFreshProgram) {
-          return deviceFingerprint ? { ...hit, boundDni: cleanDni } : hit
+          return hit
         }
         // Si es Técnico, no depende del Excel de programación diaria de simulación
         if (hit.user?.role === Role.TECNICO) {
-          return deviceFingerprint ? { ...hit, boundDni: cleanDni } : hit
+          return hit
         }
       }
     }
@@ -525,32 +576,9 @@ export async function validateUserAction(
     const isAdmin = user.role === Role.SUPER_ADMIN || user.role === Role.ADMIN_SECUNDARIO
     const effectiveRole: Role = isAdmin ? (roleOverride || Role.DOCENTE) : user.role
 
-    // Verificar y vincular el celular/equipo personal al DNI si aplica (Bloqueo anti-suplantación 1 Equipo <-> 1 DNI)
-    if (deviceFingerprint) {
-      const bindRes = await verifyAndBindDeviceForUser({
-        dni: cleanDni,
-        userId: user.id,
-        userName: user.name,
-        role: effectiveRole,
-        fingerprint: deviceFingerprint,
-        clientIp,
-      })
-      if (!bindRes.allowed) {
-        return {
-          success: false,
-          isDeviceLockedToOtherDni: bindRes.code === "DEVICE_BOUND_TO_OTHER_DNI",
-          isDniBoundToOtherDevice: bindRes.code === "DNI_BOUND_TO_OTHER_DEVICE",
-          boundDni: bindRes.boundDni,
-          boundUserName: bindRes.boundUserName,
-          message: bindRes.message,
-        }
-      }
-    }
-
     if (effectiveRole === Role.TECNICO && todaySched?.shift === Shift.DESCANSO) {
       return {
         success: false,
-        boundDni: deviceFingerprint ? cleanDni : undefined,
         message: `🏖️ Hola ${user.name}, hoy tienes asignado tu DÍA DE DESCANSO según el cronograma oficial. No requieres registrar asistencia.`,
       }
     }
@@ -559,7 +587,6 @@ export async function validateUserAction(
       return {
         success: false,
         isComision: true,
-        boundDni: deviceFingerprint ? cleanDni : undefined,
         message: `✈️ Hola ${user.name}, hoy estás en COMISIÓN DE SERVICIO / EVENTO ESPECIAL (EV) en provincia según el cronograma oficial. No es necesario marcar asistencia.`,
       }
     }
@@ -667,7 +694,7 @@ export async function validateUserAction(
       cachedDirectory.data[cleanDni] = result
     }
 
-    return deviceFingerprint ? { ...result, boundDni: cleanDni } : result
+    return result
   } catch (error) {
     console.error("[validateUserAction] Error:", error)
     return { success: false, message: "Error de conexión con la base de datos." }
@@ -684,7 +711,7 @@ export async function authorizeKioskDeviceAction(params: {
   adminUser: string
   adminPass: string
   campusName: string
-  deviceFingerprint?: DeviceFingerprintPayload | null
+  localToken?: string | null
 }): Promise<{ success: boolean; kioskToken?: string; campusName?: string; message: string }> {
   try {
     const cleanInput = (params.adminUser || "").trim()
@@ -758,8 +785,8 @@ export async function authorizeKioskDeviceAction(params: {
     }
 
     const token = `${KIOSK_TOKEN_PREFIX}${targetCampus}`
-    if (params.deviceFingerprint) {
-      await unbindDeviceByFingerprint(params.deviceFingerprint)
+    if (params.localToken) {
+      await unbindDeviceByLocalToken(params.localToken)
     }
     try {
       const cookieStore = await cookies()
@@ -810,7 +837,7 @@ export async function revokeKioskDeviceAction(): Promise<{ success: boolean }> {
 export async function authorizeKioskWithOneTimeCodeAction(
   code: string,
   preferredCampusName?: string,
-  deviceFingerprint?: DeviceFingerprintPayload | null
+  localToken?: string | null
 ): Promise<{
   success: boolean
   kioskToken?: string
@@ -828,8 +855,8 @@ export async function authorizeKioskWithOneTimeCodeAction(
       }
     }
 
-    if (deviceFingerprint) {
-      await unbindDeviceByFingerprint(deviceFingerprint)
+    if (localToken) {
+      await unbindDeviceByLocalToken(localToken)
     }
 
     const token = `${KIOSK_TOKEN_PREFIX}${result.campusName}`
@@ -948,7 +975,7 @@ type RegisterAttendanceData = {
   courseId?: string
   expectedEntryTime?: string
   kioskToken?: string
-  deviceFingerprint?: DeviceFingerprintPayload | null
+  devicePayload?: DeviceTokenPayload | null
   isOfflineSync?: boolean
   clientTimestamp?: Date 
   location?: { lat: number; lng: number; accuracy?: number }
@@ -1033,17 +1060,19 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
       } catch {}
     }
 
-    // Validación Anti-Suplantación: en celulares/dispositivos personales (!isKioskAuthorized),
-    // un equipo solo puede marcar para el único DNI que tiene vinculado, y un DNI vinculado no puede marcar desde el celular de otro compañero.
-    if (!isKioskAuthorized && data.deviceFingerprint) {
-      const clientIp = await getRequestClientIp()
-      const bindCheck = await verifyAndBindDeviceForUser({
+    // Validación y Activación por Token Único Local (v3):
+    // En celulares personales (!isKioskAuthorized), el DNI actúa como código único para activar
+    // un token local exclusivo en ese equipo. Si el DNI ya fue activado en otro celular o este celular
+    // ya tiene un token de otro DNI, se rechaza el registro.
+    let issuedActivationToken: string | undefined = undefined
+    if (!isKioskAuthorized && data.devicePayload) {
+      const bindCheck = await activateOrVerifyDeviceTokenForUser({
         dni: user.dni,
         userId: user.id,
         userName: user.name,
         role: data.role,
-        fingerprint: data.deviceFingerprint,
-        clientIp,
+        localToken: data.devicePayload.localToken,
+        isDesktopDevice: data.devicePayload.isDesktopDevice,
       })
       if (!bindCheck.allowed) {
         return {
@@ -1054,8 +1083,11 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
           boundUserName: bindCheck.boundUserName,
           message:
             bindCheck.message ||
-            "No puede registrar asistencia con un DNI distinto al vinculado en este equipo.",
+            "No puede registrar asistencia con un DNI distinto al activado en este celular.",
         }
+      }
+      if (bindCheck.activationToken) {
+        issuedActivationToken = bindCheck.activationToken
       }
     }
 
@@ -1375,6 +1407,8 @@ export async function registerAttendanceAction(data: RegisterAttendanceData) {
     return { 
       success: true, 
       newRecord: createdRecordEntry,
+      activationToken: issuedActivationToken,
+      boundDni: issuedActivationToken ? user.dni : undefined,
       message: `✓ Se registró exitosamente su ${data.type.toLowerCase()}: ${user.name} (${resolvedCampusName})`
     }
     

@@ -1,27 +1,21 @@
 "use client"
 
-import type { DeviceFingerprintPayload } from "@/lib/device-binding"
+import type { DeviceTokenPayload } from "@/lib/device-binding"
 
-export const DEVICE_TOKEN_STORAGE_KEY = "clinsim_device_unique_token_v1"
-// v2 purga automáticamente cualquier DNI contaminado en localStorage por la colisión de hardware v1 en iPhone/Android
-export const BOUND_DNI_STORAGE_KEY = "clinsim_bound_device_dni_v2"
-const LEGACY_BOUND_DNI_KEY_V1 = "clinsim_bound_device_dni_v1"
-const LEGACY_SAVED_DNI_KEY = "clinsim_saved_personal_dni"
-const IDENTITY_CACHE_NAME = "clinsim_device_identity_cache_v1"
-const IDENTITY_CACHE_URL = "/__clinsim_device_identity_v1"
+// v3: Token único de activación emitido por el servidor y guardado estrictamente en local en este equipo.
+export const ACTIVATION_TOKEN_STORAGE_KEY = "clinsim_device_activation_token_v3"
+export const ACTIVATION_DNI_STORAGE_KEY = "clinsim_device_activation_dni_v3"
+const IDENTITY_CACHE_NAME_V3 = "clinsim_device_activation_cache_v3"
+const IDENTITY_CACHE_URL_V3 = "/__clinsim_device_activation_v3"
 
-function hashString(input: string): string {
-  let h1 = 0xdeadbeef ^ input.length
-  let h2 = 0x41c6ce57 ^ input.length
-  for (let i = 0, ch; i < input.length; i++) {
-    ch = input.charCodeAt(i)
-    h1 = Math.imul(h1 ^ ch, 2654435761)
-    h2 = Math.imul(h2 ^ ch, 1597334677)
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
-  return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0")
-}
+// Claves heredadas de versiones anteriores (v1/v2) que se purgan automáticamente al abrir la app
+const LEGACY_KEYS = [
+  "clinsim_device_unique_token_v1",
+  "clinsim_bound_device_dni_v1",
+  "clinsim_bound_device_dni_v2",
+  "clinsim_saved_personal_dni",
+]
+const LEGACY_CACHE_NAME_V1 = "clinsim_device_identity_cache_v1"
 
 function getCookieValue(name: string): string | null {
   if (typeof document === "undefined") return null
@@ -37,193 +31,153 @@ function setPersistentCookie(name: string, value: string): void {
   } catch {}
 }
 
+function deleteCookie(name: string): void {
+  if (typeof document === "undefined") return
+  try {
+    document.cookie = `${name}=; path=/; max-age=0`
+  } catch {}
+}
+
 /**
- * Limpia cualquier caché heredada de la versión v1 para que los teléfonos afectados hoy
- * se autolimpien de inmediato al abrir el enlace.
+ * Elimina cualquier rastro local de las versiones v1/v2 para sanear inmediatamente
+ * cualquier teléfono que haya heredado el DNI de otro usuario.
  */
-export function purgeLegacyContaminatedDniCache(): void {
+export function purgeLegacyDeviceStorage(): void {
   if (typeof window === "undefined") return
   try {
-    localStorage.removeItem(LEGACY_BOUND_DNI_KEY_V1)
-    localStorage.removeItem(LEGACY_SAVED_DNI_KEY)
-    document.cookie = `${LEGACY_BOUND_DNI_KEY_V1}=; path=/; max-age=0`
-  } catch {}
-}
-
-export function clearLocalDeviceBindingCache(): void {
-  if (typeof window === "undefined") return
-  try {
-    localStorage.removeItem(BOUND_DNI_STORAGE_KEY)
-    localStorage.removeItem(LEGACY_BOUND_DNI_KEY_V1)
-    localStorage.removeItem(LEGACY_SAVED_DNI_KEY)
-    document.cookie = `${BOUND_DNI_STORAGE_KEY}=; path=/; max-age=0`
-    document.cookie = `${LEGACY_BOUND_DNI_KEY_V1}=; path=/; max-age=0`
-  } catch {}
-}
-
-export function saveLocalBoundDni(dni: string): void {
-  if (typeof window === "undefined" || !/^\d{8}$/.test(dni)) return
-  try {
-    purgeLegacyContaminatedDniCache()
-    localStorage.setItem(BOUND_DNI_STORAGE_KEY, dni)
-    setPersistentCookie(BOUND_DNI_STORAGE_KEY, dni)
-  } catch {}
-}
-
-export function getLocalBoundDni(): string | null {
-  if (typeof window === "undefined") return null
-  try {
-    purgeLegacyContaminatedDniCache()
-    const fromLs = localStorage.getItem(BOUND_DNI_STORAGE_KEY)
-    if (fromLs && /^\d{8}$/.test(fromLs)) return fromLs
-    const fromCookie = getCookieValue(BOUND_DNI_STORAGE_KEY)
-    if (fromCookie && /^\d{8}$/.test(fromCookie)) {
-      localStorage.setItem(BOUND_DNI_STORAGE_KEY, fromCookie)
-      return fromCookie
+    for (const key of LEGACY_KEYS) {
+      localStorage.removeItem(key)
+      deleteCookie(key)
+    }
+    if ("caches" in window) {
+      void caches.delete(LEGACY_CACHE_NAME_V1).catch(() => {})
     }
   } catch {}
-  return null
 }
 
-async function readTokenFromCacheStorage(): Promise<string | null> {
+async function readActivationFromCacheStorage(): Promise<{
+  token: string
+  dni?: string
+} | null> {
   if (typeof window === "undefined" || !("caches" in window)) return null
   try {
-    const cache = await caches.open(IDENTITY_CACHE_NAME)
-    const resp = await cache.match(IDENTITY_CACHE_URL)
+    const cache = await caches.open(IDENTITY_CACHE_NAME_V3)
+    const resp = await cache.match(IDENTITY_CACHE_URL_V3)
     if (!resp) return null
     const data = await resp.json()
-    if (data?.deviceToken && typeof data.deviceToken === "string") {
-      return data.deviceToken
+    if (data?.token && typeof data.token === "string" && data.token.startsWith("tk_v3_")) {
+      return { token: data.token, dni: typeof data.dni === "string" ? data.dni : undefined }
     }
   } catch {}
   return null
 }
 
-async function writeTokenToCacheStorage(deviceToken: string): Promise<void> {
+async function writeActivationToCacheStorage(token: string, dni: string): Promise<void> {
   if (typeof window === "undefined" || !("caches" in window)) return
   try {
-    const cache = await caches.open(IDENTITY_CACHE_NAME)
+    const cache = await caches.open(IDENTITY_CACHE_NAME_V3)
     await cache.put(
-      IDENTITY_CACHE_URL,
-      new Response(JSON.stringify({ deviceToken }), {
+      IDENTITY_CACHE_URL_V3,
+      new Response(JSON.stringify({ token, dni }), {
         headers: { "Content-Type": "application/json" },
       })
     )
   } catch {}
 }
 
-async function getOrCreateDeviceToken(): Promise<string> {
-  if (typeof window === "undefined") return "server"
+/**
+ * Guarda en local (localStorage + Cookie + CacheStorage) el token único de activación emitido por el servidor.
+ */
+export function saveLocalActivationToken(token: string, dni: string): void {
+  if (typeof window === "undefined") return
+  if (!token || !token.startsWith("tk_v3_") || !/^\d{8}$/.test(dni)) return
   try {
-    let token =
-      localStorage.getItem(DEVICE_TOKEN_STORAGE_KEY) ||
-      getCookieValue(DEVICE_TOKEN_STORAGE_KEY)
-
-    if (!token) {
-      token = await readTokenFromCacheStorage()
-    }
-
-    if (!token) {
-      const randomPart =
-        typeof crypto !== "undefined" && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`
-      token = `dev_${randomPart}`
-    }
-
-    localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, token)
-    setPersistentCookie(DEVICE_TOKEN_STORAGE_KEY, token)
-    void writeTokenToCacheStorage(token)
-    return token
-  } catch {
-    return `dev_fallback_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-  }
+    purgeLegacyDeviceStorage()
+    localStorage.setItem(ACTIVATION_TOKEN_STORAGE_KEY, token)
+    localStorage.setItem(ACTIVATION_DNI_STORAGE_KEY, dni)
+    setPersistentCookie(ACTIVATION_TOKEN_STORAGE_KEY, token)
+    setPersistentCookie(ACTIVATION_DNI_STORAGE_KEY, dni)
+    void writeActivationToCacheStorage(token, dni)
+  } catch {}
 }
 
-function detectOsFamily(ua: string, platform: string): string {
-  if (/iphone|ipad|ipod/i.test(ua)) return "IOS"
-  if (/android/i.test(ua)) return "ANDROID"
-  if (/win/i.test(ua) || /win/i.test(platform)) return "WINDOWS"
-  if (/mac/i.test(ua) || /mac/i.test(platform)) return "MAC"
-  if (/linux/i.test(ua) || /linux/i.test(platform)) return "LINUX"
-  return "OTHER"
-}
-
-function extractHardwareModelFromUA(ua: string): string {
-  const androidMatch = ua.match(/Android\s+[\d.]+;\s*([^;)]+?)(?:\s+Build\/|\))/i)
-  if (androidMatch && androidMatch[1]) {
-    const candidate = androidMatch[1].trim()
-    if (candidate && candidate !== "K" && candidate.length > 2) {
-      return candidate.toUpperCase()
-    }
-  }
-  if (/iPhone/i.test(ua)) return "IPHONE"
-  if (/iPad/i.test(ua)) return "IPAD"
-  return "GENERIC"
-}
-
-function detectStandalonePwa(): boolean {
-  if (typeof window === "undefined") return false
+/**
+ * Borra el token local (cuando un Administrador liberó el dispositivo o cuando la PC se vuelve Estación Oficial).
+ */
+export function clearLocalDeviceBindingCache(): void {
+  if (typeof window === "undefined") return
   try {
-    const isStandaloneMedia = window.matchMedia?.("(display-mode: standalone)")?.matches
-    const isIosStandalone = Boolean((window.navigator as any)?.standalone)
-    return Boolean(isStandaloneMedia || isIosStandalone)
-  } catch {
-    return false
-  }
+    purgeLegacyDeviceStorage()
+    localStorage.removeItem(ACTIVATION_TOKEN_STORAGE_KEY)
+    localStorage.removeItem(ACTIVATION_DNI_STORAGE_KEY)
+    deleteCookie(ACTIVATION_TOKEN_STORAGE_KEY)
+    deleteCookie(ACTIVATION_DNI_STORAGE_KEY)
+    if ("caches" in window) {
+      void caches.delete(IDENTITY_CACHE_NAME_V3).catch(() => {})
+    }
+  } catch {}
 }
 
-let cachedFingerprintPromise: Promise<DeviceFingerprintPayload> | null = null
-
-export async function getClientDeviceFingerprint(): Promise<DeviceFingerprintPayload> {
-  if (cachedFingerprintPromise) return cachedFingerprintPromise
-
-  cachedFingerprintPromise = (async () => {
-    const deviceToken = await getOrCreateDeviceToken()
-    const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : ""
-    const platform = typeof navigator !== "undefined" ? navigator.platform || "" : ""
-    const osFamily = detectOsFamily(ua, platform)
-
-    const sw = typeof window !== "undefined" ? window.screen?.width || 0 : 0
-    const sh = typeof window !== "undefined" ? window.screen?.height || 0 : 0
-    const minDim = Math.min(sw, sh)
-    const maxDim = Math.max(sw, sh)
-    const dpr =
-      typeof window !== "undefined"
-        ? Number((window.devicePixelRatio || 1).toFixed(2))
-        : 1
-
-    let deviceModel = extractHardwareModelFromUA(ua)
-    try {
-      const uaData = (navigator as any)?.userAgentData
-      if (uaData && typeof uaData.getHighEntropyValues === "function") {
-        const highEntropy = await Promise.race([
-          uaData.getHighEntropyValues(["model", "platformVersion"]),
-          new Promise<null>((r) => setTimeout(() => r(null), 150)),
-        ])
-        if (highEntropy?.model && String(highEntropy.model).trim().length > 1) {
-          deviceModel = String(highEntropy.model).trim().toUpperCase()
-        }
+/**
+ * Obtiene el token local v3 guardado en este celular (o null si aún no fue activado).
+ */
+export async function getLocalActivationToken(): Promise<string | null> {
+  if (typeof window === "undefined") return null
+  purgeLegacyDeviceStorage()
+  try {
+    const fromLs = localStorage.getItem(ACTIVATION_TOKEN_STORAGE_KEY)
+    if (fromLs && fromLs.startsWith("tk_v3_")) {
+      return fromLs
+    }
+    const fromCookie = getCookieValue(ACTIVATION_TOKEN_STORAGE_KEY)
+    if (fromCookie && fromCookie.startsWith("tk_v3_")) {
+      localStorage.setItem(ACTIVATION_TOKEN_STORAGE_KEY, fromCookie)
+      return fromCookie
+    }
+    const fromCache = await readActivationFromCacheStorage()
+    if (fromCache?.token) {
+      localStorage.setItem(ACTIVATION_TOKEN_STORAGE_KEY, fromCache.token)
+      setPersistentCookie(ACTIVATION_TOKEN_STORAGE_KEY, fromCache.token)
+      if (fromCache.dni) {
+        localStorage.setItem(ACTIVATION_DNI_STORAGE_KEY, fromCache.dni)
       }
-    } catch {}
-
-    const screenProfile = `${osFamily}|${minDim}x${maxDim}@${dpr}`
-    const isStandalonePwa = detectStandalonePwa()
-
-    // Cada dispositivo incluye su deviceToken único en su huella para que dos iPhones o dos Androids iguales nunca colisionen
-    const coreHardwareId = `chw_${hashString(`${deviceToken}|${screenProfile}`)}`
-    const extendedHardwareId = `ehw_${hashString(`${deviceToken}|${screenProfile}|${deviceModel}`)}`
-
-    return {
-      deviceToken,
-      coreHardwareId,
-      extendedHardwareId,
-      deviceModel,
-      screenProfile,
-      userAgent: ua.slice(0, 180),
-      isStandalonePwa,
+      return fromCache.token
     }
-  })()
+  } catch {}
+  return null
+}
 
-  return cachedFingerprintPromise
+/**
+ * Obtiene el DNI asociado al token local (solo para fallback en modo sin conexión).
+ */
+export function getLocalActivatedDni(): string | null {
+  if (typeof window === "undefined") return null
+  try {
+    const token =
+      localStorage.getItem(ACTIVATION_TOKEN_STORAGE_KEY) ||
+      getCookieValue(ACTIVATION_TOKEN_STORAGE_KEY)
+    if (!token || !token.startsWith("tk_v3_")) return null
+
+    const fromLs = localStorage.getItem(ACTIVATION_DNI_STORAGE_KEY)
+    if (fromLs && /^\d{8}$/.test(fromLs)) return fromLs
+    const fromCookie = getCookieValue(ACTIVATION_DNI_STORAGE_KEY)
+    if (fromCookie && /^\d{8}$/.test(fromCookie)) return fromCookie
+  } catch {}
+  return null
+}
+
+export function detectIsDesktopDevice(): boolean {
+  if (typeof navigator === "undefined") return false
+  const ua = navigator.userAgent || ""
+  const platform = navigator.platform || ""
+  if (/iphone|ipad|ipod|android|mobile/i.test(ua)) return false
+  return /win|mac/i.test(ua) || /win|mac/i.test(platform)
+}
+
+export async function getClientDeviceTokenPayload(): Promise<DeviceTokenPayload> {
+  const localToken = await getLocalActivationToken()
+  return {
+    localToken,
+    isDesktopDevice: detectIsDesktopDevice(),
+  }
 }
