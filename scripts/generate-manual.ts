@@ -660,9 +660,8 @@ function buildPatientCoordinatorManual(outputDirs: string[]) {
 }
 
 function main() {
-  const docsManualsDir = path.join(process.cwd(), "docs", "manuales")
   const publicManualsDir = path.join(process.cwd(), "public", "manuales")
-  const targetDirs = [docsManualsDir, publicManualsDir]
+  const targetDirs = [publicManualsDir]
 
   console.log("==================================================")
   console.log("  GENERANDO LOS 5 MANUALES OFICIALES EN PDF")
@@ -673,12 +672,6 @@ function main() {
   buildGlobalAdminManual(targetDirs)
   buildCampusAdminManual(targetDirs)
   buildPatientCoordinatorManual(targetDirs)
-
-  // También actualizamos docs/MANUAL_DE_USUARIO_CLINSIM.pdf con el manual de usuario final
-  fs.copyFileSync(
-    path.join(docsManualsDir, "1_Manual_Usuario_Final_Marcacion_Asistencia.pdf"),
-    path.join(process.cwd(), "docs", "MANUAL_DE_USUARIO_CLINSIM.pdf")
-  )
 
   console.log("==================================================")
   console.log("  TODOS LOS MANUALES FUERON GENERADOS CON EXITO")
