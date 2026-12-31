@@ -31,6 +31,8 @@ import {
   ChevronDown,
   ChevronUp,
   Search,
+  Upload,
+  FileText,
 } from "lucide-react"
 import { toast } from "sonner"
 import { 
@@ -42,6 +44,14 @@ import {
 import { getOvertimeReportAction } from "@/actions/overtime"
 import type { UserOvertimeSummary } from "@/lib/overtime"
 import { DEFAULT_SHIFT_TIMES, type ScheduleItemInput } from "@/lib/schedule-constants"
+import {
+  resolveScheduleToken,
+  parseScheduleMatrixGrid,
+  buildMatrixPreviewMeta,
+  canonicalScheduleCampusName,
+  getScheduleCampusCode,
+  type GridMergeRange,
+} from "@/lib/schedule-import-parser"
 import { Shift } from "@prisma/client"
 
 export interface MatrixCell {
@@ -736,9 +746,16 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
   // Vista Previa tipo Rol Mensual / Calendario (dividido por sedes y editable)
   const [isMatrixPreviewOpen, setIsMatrixPreviewOpen] = useState(false)
   const [matrixPreview, setMatrixPreview] = useState<MatrixSchedulePreview | null>(null)
+  const [isPreviewFromImport, setIsPreviewFromImport] = useState(false)
   const [activeCellPopup, setActiveCellPopup] = useState<{ rowId: string; day: number } | null>(null)
 
-  // Carga masiva Excel
+  // Modal Importar (Excel o PDF)
+  const [importMode, setImportMode] = useState<"choose" | "excel" | "pdf">("choose")
+  const [importTargetMonth, setImportTargetMonth] = useState<string>(() => {
+    const now = new Date()
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
+  })
+  const [isParsingPdf, setIsParsingPdf] = useState(false)
   const [excelPreview, setExcelPreview] = useState<ScheduleItemInput[]>([])
 
   const [isPending, startTransition] = useTransition()
@@ -854,141 +871,14 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
   }
 
   // Nombres de sede canónicos
-  const canonicalCampusName = (raw: string) => {
-    const u = (raw || "").toUpperCase()
-    if (u.includes("NORTE")) return "Campus Norte"
-    if (u.includes("ATE")) return "Campus Ate"
-    if (u.includes("ARAMBUR") || u.includes("MIRAFLORES")) return "Campus Aramburú"
-    return "Campus Villa"
-  }
+  const canonicalCampusName = (raw: string) => canonicalScheduleCampusName(raw)
 
   // Código corto para tokens de rotación (N: Norte, A: Ate, AR: Aramburú, V: Villa)
-  const getCampusCode = (campusName: string): string => {
-    const canon = canonicalCampusName(campusName)
-    if (canon.includes("Norte")) return "N"
-    if (canon.includes("Ate")) return "A"
-    if (canon.includes("Aramburú")) return "AR"
-    if (canon.includes("Villa")) return "V"
-    return "V"
-  }
+  const getCampusCode = (campusName: string): string => getScheduleCampusCode(campusName)
 
-  // Parsear contenido de celda de turno y rotación (ej: M, T, I, N, M(N), T(N), M(V), M(A), D, DESC)
+  // Parsear contenido de celda de turno, rotación y horarios explícitos (ej: M, T, I, M(N), I(V), M(6:30-3:30), I(6am-10pm), VACACIONES, F)
   const resolveTokenToCell = (rawToken: any, defaultCampusName: string, isSunday = false): MatrixCell => {
-    const str = String(rawToken || "").trim()
-    const upper = str.toUpperCase()
-
-    // Feriado o Descanso por Feriado
-    if (upper === "F" || upper.startsWith("FERIAD")) {
-      return {
-        token: "F",
-        shift: Shift.DESCANSO,
-        campusName: canonicalCampusName(defaultCampusName),
-        entryTime: "00:00",
-        notes: "Feriado",
-      }
-    }
-
-    // Comisión de servicio / Evento especial en provincia
-    if (upper === "EV" || upper.startsWith("EV") || upper.includes("EVENTO") || upper.includes("COMISION")) {
-      return {
-        token: "EV",
-        shift: Shift.COMISION,
-        campusName: canonicalCampusName(defaultCampusName),
-        entryTime: "00:00",
-        notes: "Comisión de Servicio / Evento Especial en Provincia",
-      }
-    }
-
-    // Vacaciones
-    if (upper.startsWith("VAC")) {
-      return {
-        token: "VAC",
-        shift: Shift.DESCANSO,
-        campusName: canonicalCampusName(defaultCampusName),
-        entryTime: "00:00",
-        notes: "Vacaciones",
-      }
-    }
-
-    // Descanso explícito o celda vacía
-    if (!str || /^(D|DESC|DESCANSO|L|LIBRE)$/i.test(upper)) {
-      return {
-        token: "D",
-        shift: Shift.DESCANSO,
-        campusName: canonicalCampusName(defaultCampusName),
-        entryTime: "00:00",
-        notes: isSunday ? "Descanso dominical" : "Descanso compensatorio semanal",
-      }
-    }
-
-    // Formato de rotación: LETRA(SEDE), ej: M(N), T(N), I(N), M(V), T(V), M(A), M(AR)
-    const rotMatch = upper.match(/^([MTIN])\s*\(([A-Z0-9]+)\)$/i)
-    if (rotMatch) {
-      const shiftLetter = rotMatch[1].toUpperCase()
-      const campusCode = rotMatch[2].toUpperCase()
-      let targetCampus = defaultCampusName
-      if (campusCode === "N") targetCampus = "Campus Norte"
-      else if (campusCode === "A") targetCampus = "Campus Ate"
-      else if (campusCode === "AR") targetCampus = "Campus Aramburú"
-      else if (campusCode === "V") targetCampus = "Campus Villa"
-
-      let shift: Shift = Shift.MANANA
-      let entryTime = "06:00"
-      if (shiftLetter === "T") {
-        shift = isSunday ? Shift.INTERMEDIO : Shift.TARDE
-        entryTime = isSunday ? "09:00" : "13:00"
-      } else if (shiftLetter === "I") {
-        shift = Shift.INTERMEDIO
-        entryTime = "08:00"
-      } else if (shiftLetter === "N") {
-        shift = Shift.NOCHE
-        entryTime = "19:00"
-      }
-
-      return {
-        token: `${shiftLetter}(${campusCode})`,
-        shift,
-        campusName: canonicalCampusName(targetCampus),
-        entryTime,
-        notes: `Rotación a ${canonicalCampusName(targetCampus)}`,
-      }
-    }
-
-    // Turno simple sin rotación: M, T, I, N
-    const singleMatch = upper.match(/^([MTIN])/i)
-    if (singleMatch) {
-      const shiftLetter = singleMatch[1].toUpperCase()
-      let shift: Shift = Shift.MANANA
-      let entryTime = "06:00"
-
-      if (shiftLetter === "T") {
-        shift = isSunday ? Shift.INTERMEDIO : Shift.TARDE
-        entryTime = isSunday ? "09:00" : "13:00"
-      } else if (shiftLetter === "I") {
-        shift = Shift.INTERMEDIO
-        entryTime = "08:00"
-      } else if (shiftLetter === "N") {
-        shift = Shift.NOCHE
-        entryTime = "19:00"
-      }
-
-      return {
-        token: shiftLetter,
-        shift,
-        campusName: canonicalCampusName(defaultCampusName),
-        entryTime,
-        notes: isSunday ? `Guardia dominical (${shift})` : `Turno ${shift}`,
-      }
-    }
-
-    // Fallback estándar
-    return {
-      token: upper,
-      shift: Shift.MANANA,
-      campusName: canonicalCampusName(defaultCampusName),
-      entryTime: "06:00",
-      notes: "Turno regular",
-    }
+    return resolveScheduleToken(rawToken, defaultCampusName, isSunday)
   }
 
   // Compatibilidad con funciones previas
@@ -1329,20 +1219,31 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
         const existing = monthRecords.find((s) => s.userId === t.id && s.date === dateStr)
         if (existing) {
           let token = "M"
+          const notesUpper = (existing.notes || "").toUpperCase()
           if (existing.shift === Shift.MANANA) token = "M"
           else if (existing.shift === Shift.TARDE) token = "T"
           else if (existing.shift === Shift.INTERMEDIO) token = "I"
           else if (existing.shift === Shift.NOCHE) token = "N"
-          else if (existing.shift === Shift.DESCANSO) token = "D"
-          else if (existing.shift === Shift.COMISION) token = "EV"
+          else if (existing.shift === Shift.DESCANSO) {
+            if (notesUpper.includes("VACACION")) token = "VAC"
+            else if (notesUpper.includes("FERIAD")) token = "F"
+            else token = "D"
+          } else if (existing.shift === Shift.COMISION) token = "EV"
 
           const schedCampus = existing.campus?.name ? canonicalCampusName(existing.campus.name) : techCampus
-          if (existing.shift !== Shift.COMISION && schedCampus !== techCampus) {
-            let code = "V"
-            if (schedCampus.includes("Norte")) code = "N"
-            else if (schedCampus.includes("Ate")) code = "A"
-            else if (schedCampus.includes("Villa")) code = "V"
+          const isSpecialHour =
+            existing.shift !== Shift.DESCANSO &&
+            existing.shift !== Shift.COMISION &&
+            Boolean(existing.expectedEntryTime) &&
+            notesUpper.includes("HORARIO ESPECIAL")
+
+          if (existing.shift !== Shift.COMISION && existing.shift !== Shift.DESCANSO && schedCampus !== techCampus) {
+            const code = getCampusCode(schedCampus)
             token = `${token}(${code})`
+          } else if (isSpecialHour && existing.expectedEntryTime) {
+            const [hh, mm] = existing.expectedEntryTime.split(":")
+            const compact = mm === "00" ? `${Number(hh)}h` : `${Number(hh)}:${mm}`
+            token = `${token}(${compact})`
           }
 
           rowObj.days[d] = {
@@ -1361,6 +1262,7 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
     })
 
     const preview = buildMatrixPreviewStructure(y, m, rows)
+    setIsPreviewFromImport(false)
     setMatrixPreview(preview)
     setIsMatrixPreviewOpen(true)
   }
@@ -1368,6 +1270,31 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
   const handleChangeMatrixMonth = async (newMonth: string) => {
     if (!newMonth) return
     setSelectedMonth(newMonth)
+
+    // Si estamos revisando un archivo recién importado (Excel o PDF), cambiar el mes destino
+    // actualiza year/month/daysMeta CONSERVANDO todos los turnos importados en memoria
+    if (isPreviewFromImport && matrixPreview) {
+      const [yStr, mStr] = newMonth.split("-")
+      const newY = parseInt(yStr, 10)
+      const newM = parseInt(mStr, 10)
+      if (!newY || !newM) return
+
+      const newDaysInMonth = new Date(newY, newM, 0).getDate()
+      const adjustedRows: MatrixRow[] = matrixPreview.rows.map((row) => {
+        const nextDays: Record<number, MatrixCell> = {}
+        for (let d = 1; d <= newDaysInMonth; d++) {
+          const dateObj = new Date(Date.UTC(newY, newM - 1, d, 12, 0, 0))
+          const isSun = dateObj.getUTCDay() === 0
+          nextDays[d] = row.days[d] || resolveTokenToCell(isSun ? "D" : "M", row.campusName, isSun)
+        }
+        return { ...row, days: nextDays }
+      })
+
+      setMatrixPreview(buildMatrixPreviewStructure(newY, newM, adjustedRows))
+      setImportTargetMonth(newMonth)
+      return
+    }
+
     await openCurrentMonthMatrix(newMonth)
   }
 
@@ -1379,6 +1306,7 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
     }
 
     startTransition(async () => {
+      const savedMonthStr = `${matrixPreview.year}-${String(matrixPreview.month).padStart(2, "0")}`
       const itemsToSave: ScheduleItemInput[] = []
 
       matrixPreview.rows.forEach((row) => {
@@ -1386,8 +1314,9 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
           const cell = row.days[d]
           if (!cell) continue
 
-          const dateStr = `${matrixPreview.year}-${String(matrixPreview.month).padStart(2, "0")}-${String(d).padStart(2, "0")}`
+          const dateStr = `${savedMonthStr}-${String(d).padStart(2, "0")}`
           itemsToSave.push({
+            userId: row.techId,
             dni: row.dni,
             name: row.name,
             date: dateStr,
@@ -1404,138 +1333,109 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
         toast.success(`¡Rol oficial de ${matrixPreview.monthLabel} guardado con éxito! (${itemsToSave.length} turnos registrados).`)
         setIsMatrixPreviewOpen(false)
         setMatrixPreview(null)
-        window.location.reload()
+        setIsPreviewFromImport(false)
+        // Cambiar el calendario al mes recién guardado y recargar sus registros SIN recargar la página (evita volver a diciembre)
+        setSelectedMonth(savedMonthStr)
+        try {
+          const refresh = await getTechnicianSchedulesAction({ month: savedMonthStr })
+          if (refresh.success && refresh.schedules) {
+            setSchedules((prev) => {
+              const others = prev.filter((s) => !s.date.startsWith(savedMonthStr))
+              return [...others, ...(refresh.schedules as any)]
+            })
+          }
+        } catch (err) {
+          console.error("Error refrescando cronograma guardado:", err)
+        }
       } else {
         toast.error(res.message)
       }
     })
   }
 
-  // Leer Excel (soporta tanto formato tabular como matriz de rol mensual)
+  // Aplicar matriz parseada (desde Excel o PDF) a la Vista Previa
+  const applyParsedMatrixToPreview = (
+    parsed: NonNullable<ReturnType<typeof parseScheduleMatrixGrid>>,
+    sourceLabel: "Excel" | "PDF"
+  ) => {
+    if (parsed.rows.length === 0) {
+      toast.error(
+        `No se encontraron técnicos registrados que coincidan con los nombres del ${sourceLabel}.${
+          parsed.unmatchedNames.length > 0
+            ? ` Nombres detectados sin coincidencia: ${parsed.unmatchedNames.slice(0, 4).join(", ")}.`
+            : ""
+        }`
+      )
+      return
+    }
+
+    const detectedMonthStr = `${parsed.year}-${String(parsed.month).padStart(2, "0")}`
+    setSelectedMonth(detectedMonthStr)
+    setImportTargetMonth(detectedMonthStr)
+    setIsPreviewFromImport(true)
+    setMatrixPreview({
+      year: parsed.year,
+      month: parsed.month,
+      monthLabel: parsed.monthLabel,
+      daysInMonth: parsed.daysInMonth,
+      daysMeta: parsed.daysMeta,
+      sedes: parsed.sedes,
+      rows: parsed.rows,
+    })
+    setIsBulkOpen(false)
+    setIsMatrixPreviewOpen(true)
+
+    const unmatchedNote =
+      parsed.unmatchedNames.length > 0
+        ? ` (${parsed.unmatchedNames.length} nombre(s) sin coincidencia omitidos)`
+        : ""
+    toast.success(
+      `¡Rol mensual (${sourceLabel}) de ${parsed.monthLabel} detectado! ${parsed.rows.length} técnicos listos para revisar y guardar.${unmatchedNote}`
+    )
+  }
+
+  // Leer Excel (soporta tanto el nuevo formato matriz de rol mensual con celdas combinadas como formato tabular)
   const handleExcelUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
+    // Permitir reseleccionar el mismo archivo si hace falta
+    e.target.value = ""
+
+    const [fallbackYearStr, fallbackMonthStr] = (importTargetMonth || selectedMonth).split("-")
+    const now = new Date()
+    const fallbackYear = parseInt(fallbackYearStr, 10) || now.getFullYear()
+    const fallbackMonth = parseInt(fallbackMonthStr, 10) || now.getMonth() + 1
 
     const reader = new FileReader()
     reader.onload = async (evt) => {
       try {
         const XLSX = await import("xlsx")
-        const bstr = evt.target?.result
-        const wb = XLSX.read(bstr, { type: "binary" })
-        const ws = wb.Sheets[wb.SheetNames[0]]
+        const data = evt.target?.result
+        const wb = XLSX.read(data, { type: "array" })
+        const sheetName = wb.SheetNames[0]
+        const ws = wb.Sheets[sheetName]
         const rawGrid: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" })
+        const merges: GridMergeRange[] = Array.isArray((ws as any)["!merges"])
+          ? (ws as any)["!merges"]
+          : []
 
         if (!rawGrid || rawGrid.length === 0) {
           toast.error("El archivo está vacío.")
           return
         }
 
-        // Detectar si es el formato de Rol Mensual de Técnicos (Matriz con días 1 al 31)
-        let isMatrixFormat = false
-        let dayRowIndex = -1
-        let dayColMap: { col: number; day: number }[] = []
+        // Intentar primero como Matriz de Rol Mensual (nuevo formato con días 1..31, SEDE VILLA/NORTE/ATE, VACACIONES, M(6:30-3:30), etc.)
+        const parsedMatrix = parseScheduleMatrixGrid({
+          rawGrid,
+          merges,
+          extraHeaderTexts: [sheetName || "", file.name || ""],
+          technicians,
+          fallbackYear,
+          fallbackMonth,
+        })
 
-        // Buscar fila que contenga los días numerados del 1 al 28+
-        for (let r = 0; r < Math.min(rawGrid.length, 10); r++) {
-          const row = rawGrid[r]
-          const numbers: { col: number; day: number }[] = []
-          for (let c = 0; c < row.length; c++) {
-            const val = Number(String(row[c]).trim())
-            if (!isNaN(val) && val >= 1 && val <= 31) {
-              numbers.push({ col: c, day: val })
-            }
-          }
-          if (numbers.length >= 15) {
-            isMatrixFormat = true
-            dayRowIndex = r
-            dayColMap = numbers
-            break
-          }
-        }
-
-        if (isMatrixFormat) {
-          // Detectar Mes y Año del encabezado o usar el actual
-          const fullText = rawGrid.slice(0, 5).map((r) => r.join(" ")).join(" ").toLowerCase()
-          const today = new Date()
-          let refYear = today.getFullYear()
-          let refMonth = today.getMonth() + 1
-
-          const monthMap: Record<string, number> = {
-            enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6,
-            julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12
-          }
-          for (const [mName, mNum] of Object.entries(monthMap)) {
-            if (fullText.includes(mName)) {
-              refMonth = mNum
-              break
-            }
-          }
-          const ym = fullText.match(/202\d/)
-          if (ym) refYear = Number(ym[0])
-
-          let currentCampus = "Campus Villa"
-          const matrixRows: MatrixRow[] = []
-          const daysInMonth = new Date(refYear, refMonth, 0).getDate()
-
-          for (let r = dayRowIndex + 1; r < rawGrid.length; r++) {
-            const row = rawGrid[r]
-            const lineText = row.map((cell) => String(cell || "").trim()).join(" ")
-            const upperLine = lineText.toUpperCase()
-
-            // Detección de encabezado de sección de sede
-            if (upperLine.includes("SEDE VILLA")) {
-              currentCampus = "Campus Villa"
-              continue
-            } else if (upperLine.includes("SEDE NORTE")) {
-              currentCampus = "Campus Norte"
-              continue
-            } else if (upperLine.includes("SEDE ATE")) {
-              currentCampus = "Campus Ate"
-              continue
-            } else if (upperLine.includes("ARAMBUR") || upperLine.includes("MIRAFLORES")) {
-              currentCampus = "Campus Aramburú"
-              continue
-            }
-
-            if (upperLine.includes("EVENTOS DEL MES") || upperLine.includes("FERIADO")) {
-              continue
-            }
-
-            // Primeras columnas suelen contener el nombre del técnico
-            const nameCandidate = row.slice(0, 4).filter(Boolean).map(String).join(" ").trim()
-            if (!nameCandidate || nameCandidate.length < 3) continue
-
-            const tech = matchTechFromText(nameCandidate)
-            if (!tech) continue
-
-            const rowDays: Record<number, MatrixCell> = {}
-
-            // Recorrer las columnas de los días
-            for (let d = 1; d <= daysInMonth; d++) {
-              const colObj = dayColMap.find((x) => x.day === d)
-              const cellVal = colObj ? row[colObj.col] : ""
-              const dateStr = `${refYear}-${String(refMonth).padStart(2, "0")}-${String(d).padStart(2, "0")}`
-              const dObj = new Date(`${dateStr}T12:00:00Z`)
-              const isSunday = dObj.getUTCDay() === 0
-
-              rowDays[d] = resolveTokenToCell(cellVal, currentCampus, isSunday)
-            }
-
-            matrixRows.push({
-              rowId: `excel-row-${r}-${tech.id || Math.random()}`,
-              techId: tech.id,
-              name: tech.name,
-              dni: tech.dni,
-              campusName: currentCampus,
-              days: rowDays,
-            })
-          }
-
-          const preview = buildMatrixPreviewStructure(refYear, refMonth, matrixRows)
-          setMatrixPreview(preview)
-          setIsBulkOpen(false)
-          setIsMatrixPreviewOpen(true)
-          toast.success(`¡Rol mensual de ${preview.monthLabel} detectado! Se abrió la vista previa tipo calendario por sedes para revisar o editar.`)
+        if (parsedMatrix) {
+          applyParsedMatrixToPreview(parsedMatrix, "Excel")
           return
         }
 
@@ -1557,44 +1457,21 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
           const dObj = rawDate ? new Date(`${rawDate}T12:00:00Z`) : null
           const isSunday = dObj ? dObj.getUTCDay() === 0 : false
 
-          let shiftVal: Shift = Shift.MANANA
-          const sText = getVal(["turno", "shift", "horario"]).toUpperCase()
-          if (sText.includes("EV") || sText.includes("EVENTO") || sText.includes("COMISION")) {
-            shiftVal = Shift.COMISION
-          } else if (sText.includes("DESC") || sText.includes("LIBRE") || sText === "D" || sText === "L") {
-            shiftVal = Shift.DESCANSO
-          } else if (sText.includes("TARDE") || sText === "T") {
-            shiftVal = isSunday ? Shift.INTERMEDIO : Shift.TARDE
-          } else if (sText.includes("INTER") || sText.includes("MED") || sText === "I") {
-            shiftVal = Shift.INTERMEDIO
-          } else if (sText.includes("NOCHE") || sText === "N") {
-            shiftVal = Shift.NOCHE
-          }
+          const resolved = resolveTokenToCell(
+            getVal(["turno", "shift", "horario"]),
+            getVal(["sede", "campus", "local"]) || "Campus Villa",
+            isSunday
+          )
 
-          let entryTime = getVal(["entrada", "hora", "ingreso", "hora_entrada"])
-          if (!entryTime) {
-            if (shiftVal === Shift.DESCANSO || shiftVal === Shift.COMISION) entryTime = "00:00"
-            else if (isSunday && shiftVal === Shift.INTERMEDIO) entryTime = "09:00"
-            else entryTime = DEFAULT_SHIFT_TIMES[shiftVal]?.entry || "06:00"
-          }
-
-          let notes = getVal(["notas", "observacion", "observaciones", "notes"])
-          if (!notes) {
-            if (shiftVal === Shift.COMISION) {
-              notes = "Comisión de Servicio / Evento Especial en Provincia"
-            } else if (shiftVal === Shift.DESCANSO) {
-              notes = isSunday ? "Descanso dominical" : "Descanso compensatorio semanal"
-            } else if (isSunday) {
-              notes = `Guardia dominical (${shiftVal})`
-            }
-          }
+          const entryTime = getVal(["entrada", "hora", "ingreso", "hora_entrada"]) || resolved.entryTime
+          const notes = getVal(["notas", "observacion", "observaciones", "notes"]) || resolved.notes
 
           return {
             dni: getVal(["dni", "documento", "id"]),
             name: getVal(["nombre", "tecnico", "técnico", "nombres", "name"]),
             date: rawDate,
-            campusName: canonicalCampusName(getVal(["sede", "campus", "local"])),
-            shift: shiftVal,
+            campusName: resolved.campusName,
+            shift: resolved.shift,
             expectedEntryTime: entryTime,
             notes,
           } as any
@@ -1607,7 +1484,58 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
         toast.error("Error al procesar el archivo Excel.")
       }
     }
-    reader.readAsBinaryString(file)
+    reader.readAsArrayBuffer(file)
+  }
+
+  // Leer PDF del nuevo formato institucional (vía /api/schedules/parse-pdf)
+  const handlePdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    e.target.value = ""
+
+    const [fallbackYearStr, fallbackMonthStr] = (importTargetMonth || selectedMonth).split("-")
+    const now = new Date()
+    const fallbackYear = parseInt(fallbackYearStr, 10) || now.getFullYear()
+    const fallbackMonth = parseInt(fallbackMonthStr, 10) || now.getMonth() + 1
+
+    setIsParsingPdf(true)
+    try {
+      const formData = new FormData()
+      formData.append("file", file)
+
+      const response = await fetch("/api/schedules/parse-pdf", {
+        method: "POST",
+        body: formData,
+      })
+      const json = await response.json()
+
+      if (!response.ok || !json.success) {
+        toast.error(json.message || "No se pudo leer el archivo PDF.")
+        return
+      }
+
+      const parsedMatrix = parseScheduleMatrixGrid({
+        rawGrid: json.rawGrid || [],
+        extraHeaderTexts: [...(json.headerTexts || []), file.name || ""],
+        technicians,
+        fallbackYear,
+        fallbackMonth,
+      })
+
+      if (!parsedMatrix) {
+        toast.error(
+          "No se detectó la cuadrícula de días (1 al 31) en el PDF. Verifica que el PDF corresponda al formato de Rol Mensual de Técnicos."
+        )
+        return
+      }
+
+      applyParsedMatrixToPreview(parsedMatrix, "PDF")
+    } catch (err) {
+      console.error("[handlePdfUpload] Error:", err)
+      toast.error("Error al procesar el archivo PDF.")
+    } finally {
+      setIsParsingPdf(false)
+    }
   }
 
   // Guardar Lote Excel tabular tradicional
@@ -1617,9 +1545,19 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
       const res = await bulkUpsertTechnicianSchedulesAction(excelPreview)
       if (res.success) {
         toast.success(res.message)
+        const targetMonth = excelPreview[0]?.date?.slice(0, 7) || selectedMonth
         setIsBulkOpen(false)
         setExcelPreview([])
-        window.location.reload()
+        setSelectedMonth(targetMonth)
+        try {
+          const refresh = await getTechnicianSchedulesAction({ month: targetMonth })
+          if (refresh.success && refresh.schedules) {
+            setSchedules((prev) => {
+              const others = prev.filter((s) => !s.date.startsWith(targetMonth))
+              return [...others, ...(refresh.schedules as any)]
+            })
+          }
+        } catch {}
       } else {
         toast.error(res.message)
       }
@@ -1674,12 +1612,17 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
           </Button>
 
           <Button
-            onClick={() => setIsBulkOpen(true)}
+            onClick={() => {
+              setImportMode("choose")
+              setImportTargetMonth(selectedMonth)
+              setExcelPreview([])
+              setIsBulkOpen(true)
+            }}
             variant="outline"
             className="h-10 px-3.5 border-slate-200 text-slate-700 hover:bg-slate-50 font-bold rounded-xl flex items-center gap-2 text-xs md:text-sm"
           >
-            <FileSpreadsheet size={16} className="text-emerald-600" />
-            Importar Excel
+            <Upload size={16} className="text-emerald-600" />
+            Importar
           </Button>
 
           <Button
@@ -2088,57 +2031,183 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
         </form>
       </ScheduleModal>
 
-      {/* MODAL: IMPORTACIÓN EXCEL */}
+      {/* MODAL: IMPORTAR CRONOGRAMA (EXCEL O PDF) */}
       <ScheduleModal
         isOpen={isBulkOpen}
-        onClose={() => setIsBulkOpen(false)}
-        title="Importar Cronograma desde Excel"
+        onClose={() => {
+          setIsBulkOpen(false)
+          setImportMode("choose")
+          setExcelPreview([])
+        }}
+        title={
+          importMode === "excel"
+            ? "Importar Cronograma desde Excel"
+            : importMode === "pdf"
+            ? "Importar Cronograma desde PDF"
+            : "Importar Cronograma de Técnicos"
+        }
       >
         <div className="space-y-5">
-          <p className="text-xs text-slate-500 font-medium">
-            Sube un archivo Excel (.xlsx / .csv) con columnas: <strong>DNI</strong> o <strong>Nombre</strong>, <strong>Fecha</strong> (YYYY-MM-DD), <strong>Sede</strong> (ej: Campus Villa), y <strong>Turno</strong> (Mañana, Intermedio, Tarde).
-          </p>
-
-          <div className="border-2 border-dashed border-slate-200 hover:border-emerald-500 p-8 rounded-2xl text-center bg-slate-50 hover:bg-emerald-50/50 transition-all cursor-pointer relative">
-            <input
-              type="file"
-              accept=".xlsx,.xls,.csv"
-              onChange={handleExcelUpload}
-              className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+          {/* Selector de Mes y Año Destino (respaldo si el archivo no indica mes/año en el título) */}
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <label className="text-xs font-black uppercase tracking-wider text-slate-700 block">
+                Mes y Año de Destino
+              </label>
+              <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+                Si el archivo tiene el mes en su título (ej. &ldquo;ROL TÉCNICOS ENERO&rdquo;), se detectará automáticamente y podrás ajustarlo en la vista previa.
+              </p>
+            </div>
+            <Input
+              type="month"
+              value={importTargetMonth}
+              onChange={(e) => setImportTargetMonth(e.target.value)}
+              className="h-11 sm:w-48 bg-white border-slate-200 font-bold text-slate-800 rounded-xl shrink-0"
             />
-            <FileSpreadsheet className="mx-auto text-emerald-600 mb-2" size={40} />
-            <p className="font-bold text-slate-700 text-sm">Arrastra tu archivo Excel aquí o haz clic para seleccionarlo</p>
-            <p className="text-xs text-slate-400 mt-1">Formatos soportados: .xlsx, .xls, .csv</p>
           </div>
 
-          {excelPreview.length > 0 && (
+          {importMode === "choose" ? (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-black uppercase tracking-wider text-slate-500">
-                  Vista Previa ({excelPreview.length} registros listos)
-                </span>
+              <p className="text-xs text-slate-500 font-semibold">
+                Elige el formato del archivo de rol mensual que deseas subir:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setImportMode("excel")}
+                  className="group p-6 rounded-2xl border-2 border-slate-200 hover:border-emerald-500 bg-white hover:bg-emerald-50/50 text-left transition-all flex flex-col items-center text-center gap-3 shadow-xs hover:shadow-md"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center group-hover:scale-105 transition-transform">
+                    <FileSpreadsheet size={30} />
+                  </div>
+                  <div>
+                    <h4 className="font-black text-base text-slate-800">Importar Excel</h4>
+                    <p className="text-xs text-slate-500 font-medium mt-1">
+                      Archivos <strong>.xlsx, .xls o .csv</strong> con el nuevo formato de rol mensual o tabla de turnos.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setImportMode("pdf")}
+                  className="group p-6 rounded-2xl border-2 border-slate-200 hover:border-rose-500 bg-white hover:bg-rose-50/50 text-left transition-all flex flex-col items-center text-center gap-3 shadow-xs hover:shadow-md"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-rose-100 text-rose-700 flex items-center justify-center group-hover:scale-105 transition-transform">
+                    <FileText size={30} />
+                  </div>
+                  <div>
+                    <h4 className="font-black text-base text-slate-800">Importar PDF</h4>
+                    <p className="text-xs text-slate-500 font-medium mt-1">
+                      Archivo <strong>.pdf</strong> del nuevo formato de rol mensual (exportado desde Excel).
+                    </p>
+                  </div>
+                </button>
               </div>
-              <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-100 font-bold text-slate-600 sticky top-0">
-                    <tr>
-                      <th className="p-2 text-left">DNI / Nombre</th>
-                      <th className="p-2 text-left">Fecha</th>
-                      <th className="p-2 text-left">Sede</th>
-                      <th className="p-2 text-left">Turno</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {excelPreview.slice(0, 50).map((r, i) => (
-                      <tr key={i} className="border-t border-slate-100">
-                        <td className="p-2 font-medium">{r.dni || (r as any).name}</td>
-                        <td className="p-2">{r.date}</td>
-                        <td className="p-2">{r.campusName}</td>
-                        <td className="p-2 font-bold">{r.shift}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            </div>
+          ) : importMode === "excel" ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-slate-500 font-medium">
+                  Soporta el nuevo formato institucional (SEDE VILLA / NORTE / ATE, <strong>VACACIONES</strong>, <strong>M (N)</strong>, <strong>I (V)</strong>, <strong>M (6:30-3:30)</strong>, <strong>I (6am-10pm)</strong>) y formato tabular.
+                </p>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setImportMode("choose")
+                    setExcelPreview([])
+                  }}
+                  className="text-xs font-bold text-slate-500 hover:text-slate-800 shrink-0"
+                >
+                  ← Cambiar formato
+                </Button>
+              </div>
+
+              <div className="border-2 border-dashed border-slate-200 hover:border-emerald-500 p-8 rounded-2xl text-center bg-slate-50 hover:bg-emerald-50/50 transition-all cursor-pointer relative">
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  onChange={handleExcelUpload}
+                  className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                />
+                <FileSpreadsheet className="mx-auto text-emerald-600 mb-2" size={40} />
+                <p className="font-bold text-slate-700 text-sm">Arrastra tu archivo Excel aquí o haz clic para seleccionarlo</p>
+                <p className="text-xs text-slate-400 mt-1">Formatos soportados: .xlsx, .xls, .csv</p>
+              </div>
+
+              {excelPreview.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-500">
+                      Vista Previa ({excelPreview.length} registros listos)
+                    </span>
+                  </div>
+                  <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-xs">
+                      <thead className="bg-slate-100 font-bold text-slate-600 sticky top-0">
+                        <tr>
+                          <th className="p-2 text-left">DNI / Nombre</th>
+                          <th className="p-2 text-left">Fecha</th>
+                          <th className="p-2 text-left">Sede</th>
+                          <th className="p-2 text-left">Turno</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {excelPreview.slice(0, 50).map((r, i) => (
+                          <tr key={i} className="border-t border-slate-100">
+                            <td className="p-2 font-medium">{r.dni || (r as any).name}</td>
+                            <td className="p-2">{r.date}</td>
+                            <td className="p-2">{r.campusName}</td>
+                            <td className="p-2 font-bold">{r.shift}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-slate-500 font-medium">
+                  Sube el PDF del rol mensual de técnicos. El sistema detectará automáticamente el mes, sedes, vacaciones, rotaciones y horarios especiales.
+                </p>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={isParsingPdf}
+                  onClick={() => setImportMode("choose")}
+                  className="text-xs font-bold text-slate-500 hover:text-slate-800 shrink-0"
+                >
+                  ← Cambiar formato
+                </Button>
+              </div>
+
+              <div className="border-2 border-dashed border-slate-200 hover:border-rose-500 p-8 rounded-2xl text-center bg-slate-50 hover:bg-rose-50/50 transition-all cursor-pointer relative">
+                <input
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  disabled={isParsingPdf}
+                  onChange={handlePdfUpload}
+                  className="absolute inset-0 opacity-0 cursor-pointer w-full h-full disabled:cursor-wait"
+                />
+                {isParsingPdf ? (
+                  <>
+                    <Loader2 className="mx-auto text-rose-600 mb-2 animate-spin" size={40} />
+                    <p className="font-bold text-slate-700 text-sm">Analizando estructura y turnos del PDF...</p>
+                    <p className="text-xs text-slate-400 mt-1">Esto tomará solo un momento</p>
+                  </>
+                ) : (
+                  <>
+                    <FileText className="mx-auto text-rose-600 mb-2" size={40} />
+                    <p className="font-bold text-slate-700 text-sm">Arrastra tu archivo PDF aquí o haz clic para seleccionarlo</p>
+                    <p className="text-xs text-slate-400 mt-1">Formato soportado: .pdf (Rol Mensual de Técnicos)</p>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -2149,20 +2218,23 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
               variant="outline"
               onClick={() => {
                 setIsBulkOpen(false)
+                setImportMode("choose")
                 setExcelPreview([])
               }}
               className="flex-1 h-12 rounded-xl font-bold"
             >
               Cancelar
             </Button>
-            <Button
-              type="button"
-              disabled={excelPreview.length === 0 || isPending}
-              onClick={handleSaveBulkExcel}
-              className="flex-1 h-12 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-md"
-            >
-              {isPending ? <Loader2 className="animate-spin" /> : `Guardar ${excelPreview.length} Asignaciones`}
-            </Button>
+            {importMode === "excel" && excelPreview.length > 0 && (
+              <Button
+                type="button"
+                disabled={isPending}
+                onClick={handleSaveBulkExcel}
+                className="flex-1 h-12 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-md"
+              >
+                {isPending ? <Loader2 className="animate-spin" /> : `Guardar ${excelPreview.length} Asignaciones`}
+              </Button>
+            )}
           </div>
         </div>
       </ScheduleModal>
@@ -2752,33 +2824,40 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                     </h3>
 
                     {/* Selector y Navegación de Mes */}
-                    <div className="flex items-center gap-1 bg-slate-800/90 border border-slate-700/80 rounded-lg p-1 shadow-inner">
-                      <button
-                        type="button"
-                        onClick={() => handleChangeMatrixMonth(getPrevMonth(selectedMonth))}
-                        className="p-1 hover:bg-slate-700 text-slate-300 hover:text-white rounded transition-colors"
-                        title="Mes anterior"
-                      >
-                        <ChevronLeft size={16} />
-                      </button>
-                      <input
-                        type="month"
-                        value={selectedMonth}
-                        onChange={(e) => handleChangeMatrixMonth(e.target.value)}
-                        className="bg-transparent text-white font-bold text-xs px-2 py-0.5 outline-none cursor-pointer"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleChangeMatrixMonth(getNextMonth(selectedMonth))}
-                        className="p-1 hover:bg-slate-700 text-slate-300 hover:text-white rounded transition-colors"
-                        title="Mes siguiente"
-                      >
-                        <ChevronRight size={16} />
-                      </button>
-                    </div>
+                    {(() => {
+                      const previewMonthStr = `${matrixPreview.year}-${String(matrixPreview.month).padStart(2, "0")}`
+                      return (
+                        <div className="flex items-center gap-1 bg-slate-800/90 border border-slate-700/80 rounded-lg p-1 shadow-inner">
+                          <button
+                            type="button"
+                            onClick={() => handleChangeMatrixMonth(getPrevMonth(previewMonthStr))}
+                            className="p-1 hover:bg-slate-700 text-slate-300 hover:text-white rounded transition-colors"
+                            title="Mes anterior"
+                          >
+                            <ChevronLeft size={16} />
+                          </button>
+                          <input
+                            type="month"
+                            value={previewMonthStr}
+                            onChange={(e) => handleChangeMatrixMonth(e.target.value)}
+                            className="bg-transparent text-white font-bold text-xs px-2 py-0.5 outline-none cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleChangeMatrixMonth(getNextMonth(previewMonthStr))}
+                            className="p-1 hover:bg-slate-700 text-slate-300 hover:text-white rounded transition-colors"
+                            title="Mes siguiente"
+                          >
+                            <ChevronRight size={16} />
+                          </button>
+                        </div>
+                      )
+                    })()}
                   </div>
                   <p className="text-xs text-slate-300 mt-1">
-                    Vista calendario dividida por sedes institucionales. Puedes hacer clic en cualquier celda para corregir errores o rotaciones.
+                    {isPreviewFromImport
+                      ? "Archivo importado listo para guardar. Si necesitas cambiar el mes o año destino, ajústalo arriba sin perder los turnos cargados."
+                      : "Vista calendario dividida por sedes institucionales. Puedes hacer clic en cualquier celda para corregir errores o rotaciones."}
                   </p>
                 </div>
               </div>
@@ -2998,6 +3077,8 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                                   badgeColor = "bg-pink-100 text-pink-900 border-pink-300 font-black"
                                 } else if (dayCell.token.includes("(AR)")) {
                                   badgeColor = "bg-cyan-100 text-cyan-900 border-cyan-300 font-black"
+                                } else if (/\(\d/.test(dayCell.token)) {
+                                  badgeColor = "bg-sky-100 text-sky-900 border-sky-400 font-black text-[10px]"
                                 } else if (/\([A-Z0-9]+\)/.test(dayCell.token)) {
                                   badgeColor = "bg-purple-100 text-purple-900 border-purple-300 font-black"
                                 } else if (dayCell.token === "EV" || dayCell.token.startsWith("EV")) {
@@ -3005,7 +3086,7 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                                 } else if (dayCell.token === "F") {
                                   badgeColor = "bg-yellow-200 text-yellow-900 border-yellow-400 font-black"
                                 } else if (dayCell.token === "VAC") {
-                                  badgeColor = "bg-emerald-200 text-emerald-900 border-emerald-400 font-black"
+                                  badgeColor = "bg-orange-200 text-orange-950 border-orange-400 font-black"
                                 } else if (dayCell.token === "D") {
                                   badgeColor = isSunday
                                     ? "bg-amber-50/70 text-amber-700/60 font-semibold"
@@ -3025,8 +3106,8 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                                         if (isPopupOpen) setActiveCellPopup(null)
                                         else setActiveCellPopup({ rowId: row.rowId, day: meta.dayNumber })
                                       }}
-                                      title={`Día ${meta.dayNumber} (${meta.dayLetter}): ${dayCell.token} - ${dayCell.shift} en ${dayCell.campusName}`}
-                                      className={`w-full h-8 flex items-center justify-center rounded text-xs transition-all border ${badgeColor} ${
+                                      title={`Día ${meta.dayNumber} (${meta.dayLetter}): ${dayCell.token} - ${dayCell.shift} (${dayCell.entryTime}) en ${dayCell.campusName}${dayCell.notes ? ` · ${dayCell.notes}` : ""}`}
+                                      className={`w-full h-8 px-0.5 flex items-center justify-center rounded text-[11px] leading-none transition-all border ${badgeColor} ${
                                         isPopupOpen ? "ring-2 ring-blue-600 scale-105 z-20 shadow-md" : ""
                                       }`}
                                     >

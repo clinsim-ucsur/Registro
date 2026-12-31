@@ -1873,6 +1873,162 @@ async function main() {
     "Validación Dinámica Sede Ate (Excel Diario): Si 1ra actividad en Ate es 09:00, el ingreso técnico se ajusta a 08:00 (1h antes)"
   )
 
+  // =========================================================================
+  // 22. IMPORTACIÓN DEL NUEVO FORMATO (EXCEL + PDF), DETECCIÓN DE ENERO 2027 Y CELDAS ESPECIALES
+  // =========================================================================
+  console.log("\n[TEST 22] Probando Nuevo Formato de Rol Mensual (Excel y PDF), Detección de Mes Enero y Turnos Especiales...")
+
+  const {
+    resolveScheduleToken,
+    parseScheduleMatrixGrid,
+  } = await import("../src/lib/schedule-import-parser")
+  const { extractScheduleGridFromPdfBuffer } = await import("../src/lib/pdf-schedule-extractor")
+
+  // 22.1 Tokens del nuevo formato: M (6:30-3:30), I (6am-10pm), M (N), I (V), VACACIONES
+  const tokSpecialM = resolveScheduleToken("M (6:30-3:30)", "Campus Ate", false)
+  const tokSpecialI = resolveScheduleToken("I (6am-10pm)", "Campus Ate", false)
+  const tokRotN = resolveScheduleToken("M (N)", "Campus Ate", false)
+  const tokRotV = resolveScheduleToken("I (V)", "Campus Norte", false)
+  const tokVac = resolveScheduleToken("VACACIONES", "Campus Villa", false)
+
+  assert(
+    tokSpecialM.shift === Shift.MANANA &&
+      tokSpecialM.entryTime === "06:30" &&
+      tokSpecialI.shift === Shift.INTERMEDIO &&
+      tokSpecialI.entryTime === "06:00" &&
+      tokRotN.shift === Shift.MANANA &&
+      tokRotN.campusName === "Campus Norte" &&
+      tokRotV.shift === Shift.INTERMEDIO &&
+      tokRotV.campusName === "Campus Villa" &&
+      tokVac.shift === Shift.DESCANSO &&
+      tokVac.token === "VAC",
+    "Nuevo Formato de Celdas: Parsea M (6:30-3:30)->06:30, I (6am-10pm)->06:00, M (N)->Norte, I (V)->Villa y VACACIONES"
+  )
+
+  // 22.2 Detección de Enero 2027 desde 'ROL TÉCNICOS ENERO' estando en Diciembre 2026 + expansión de celdas combinadas VACACIONES
+  const mockTechsForImport = [
+    { id: "t1", name: "German Flores", dni: "11111111" },
+    { id: "t2", name: "David Poma Ramos", dni: "22222222" },
+    { id: "t3", name: "Alexis Lucas", dni: "33333333" },
+  ]
+  const dayLettersJan2027 = ["", "V", "S", "D", "L", "M", "X", "J", "V", "S", "D", "L", "M", "X", "J", "V", "S", "D", "L", "M", "X", "J", "V", "S", "D", "L", "M", "X", "J", "V", "S", "D"]
+  const dayNums31 = ["Nombres", ...Array.from({ length: 31 }, (_, i) => i + 1)]
+  const germanRow = ["German Flores", "VACACIONES", "", "", "", "T", "T", "T", "T", "I", "", "T"]
+  const alexisRow = ["Alexis Lucas", "", "", "", "", "I (V)", "I (V)"]
+  const davidRow = ["David Poma Ramos", "VACACIONES", "", "", "", "M (N)", "M (6:30-3:30)", "I (6am-10pm)"]
+
+  const excelGridMock: any[][] = [
+    ["", "", "", "ROL TÉCNICOS ENERO"],
+    dayLettersJan2027,
+    dayNums31,
+    ["SEDE VILLA"],
+    germanRow,
+    ["SEDE NORTE"],
+    alexisRow,
+    ["SEDE ATE"],
+    davidRow,
+    ["Eventos del Mes"],
+    ["Leyenda", "Vacaciones"],
+  ]
+  const excelMergesMock = [
+    { s: { r: 4, c: 1 }, e: { r: 4, c: 4 } }, // German Flores VACACIONES días 1..4
+    { s: { r: 8, c: 1 }, e: { r: 8, c: 4 } }, // David Poma VACACIONES días 1..4
+  ]
+
+  const parsedExcel = parseScheduleMatrixGrid({
+    rawGrid: excelGridMock,
+    merges: excelMergesMock,
+    technicians: mockTechsForImport,
+    fallbackYear: 2026,
+    fallbackMonth: 12, // Simulando estar en Diciembre 2026
+    referenceDate: new Date("2026-12-31T12:00:00-05:00"),
+  })
+
+  const parsedGerman = parsedExcel?.rows.find((r) => r.techId === "t1")
+  const parsedAlexis = parsedExcel?.rows.find((r) => r.techId === "t3")
+  const parsedDavid = parsedExcel?.rows.find((r) => r.techId === "t2")
+
+  assert(
+    parsedExcel !== null &&
+      parsedExcel.month === 1 &&
+      parsedExcel.year === 2027 &&
+      parsedExcel.rows.length === 3 &&
+      parsedGerman?.days[1]?.token === "VAC" &&
+      parsedGerman?.days[4]?.token === "VAC" &&
+      parsedGerman?.days[5]?.shift === Shift.TARDE &&
+      parsedAlexis?.days[5]?.campusName === "Campus Villa" &&
+      parsedDavid?.days[5]?.campusName === "Campus Norte" &&
+      parsedDavid?.days[6]?.entryTime === "06:30" &&
+      parsedDavid?.days[7]?.entryTime === "06:00",
+    "Importación Excel Nuevo Formato: Detecta Enero 2027 (no Diciembre), expande VACACIONES combinadas (días 1-4) y lee horarios/rotaciones"
+  )
+
+  // 22.3 Extracción y parseo real de PDF generado con el nuevo formato (jsPDF + pdfjs-dist), incluyendo columnas de ancho variable como Excel -> PDF
+  const { jsPDF } = await import("jspdf")
+  const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "a4" })
+  doc.setFontSize(6)
+  doc.text("ROL TÉCNICOS ENERO", 400, 30, { align: "center" })
+
+  // Anchos variables por columna (igual que Excel cuando una columna tiene "M (6:30-3:30)" o "I (6am-10pm)")
+  const colWidths = Array.from({ length: 31 }, (_, i) => {
+    const dayNum = i + 1
+    if (dayNum === 6 || dayNum === 7) return 44
+    return 18
+  })
+  const colX: number[] = []
+  let curX = 120
+  for (let i = 0; i < 31; i++) {
+    colX.push(curX)
+    curX += colWidths[i]
+  }
+  const colCenter = (dayNum: number) => colX[dayNum - 1] + colWidths[dayNum - 1] / 2
+
+  for (let d = 1; d <= 31; d++) {
+    doc.rect(colX[d - 1], 52, colWidths[d - 1], 12)
+    doc.text(dayLettersJan2027[d], colCenter(d), 48, { align: "center" })
+    doc.text(String(d), colCenter(d), 60, { align: "center" })
+  }
+  doc.text("Nombres", 20, 60)
+  doc.text("SEDE VILLA", 400, 74, { align: "center" })
+  doc.text("German Flores", 20, 88)
+  // Celda combinada VACACIONES días 1..4
+  const vacWidth = colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3]
+  doc.rect(colX[0], 80, vacWidth, 12)
+  doc.text("VACACIONES", colX[0] + vacWidth / 2, 88, { align: "center" })
+  doc.text("T", colCenter(5), 88, { align: "center" })
+  doc.text("SEDE ATE", 400, 102, { align: "center" })
+  doc.text("David Poma Ramos", 20, 116)
+  doc.text("M (N)", colCenter(5), 116, { align: "center" })
+  doc.text("M (6:30-3:30)", colCenter(6), 116, { align: "center" })
+  doc.text("I (6am-10pm)", colCenter(7), 116, { align: "center" })
+
+  const pdfBytes = new Uint8Array(doc.output("arraybuffer"))
+  const pdfExtracted = await extractScheduleGridFromPdfBuffer(pdfBytes)
+  const parsedPdf = parseScheduleMatrixGrid({
+    rawGrid: pdfExtracted.rawGrid,
+    extraHeaderTexts: pdfExtracted.headerTexts,
+    technicians: mockTechsForImport,
+    fallbackYear: 2026,
+    fallbackMonth: 12,
+    referenceDate: new Date("2026-12-31T12:00:00-05:00"),
+  })
+
+  const pdfGerman = parsedPdf?.rows.find((r) => r.techId === "t1")
+  const pdfDavid = parsedPdf?.rows.find((r) => r.techId === "t2")
+
+  assert(
+    parsedPdf !== null &&
+      parsedPdf.month === 1 &&
+      parsedPdf.year === 2027 &&
+      pdfGerman?.days[1]?.token === "VAC" &&
+      pdfGerman?.days[4]?.token === "VAC" &&
+      pdfGerman?.days[5]?.shift === Shift.TARDE &&
+      pdfDavid?.days[5]?.campusName === "Campus Norte" &&
+      pdfDavid?.days[6]?.entryTime === "06:30" &&
+      pdfDavid?.days[7]?.entryTime === "06:00",
+    "Importación PDF Nuevo Formato (pdfjs-dist): Extrae cuadrícula, detecta Enero 2027, expande VACACIONES por rectángulo y lee M(6:30-3:30) / I(6am-10pm)"
+  )
+
   console.log("\n==================================================")
   console.log(`  RESUMEN DE PRUEBAS: ${passedTests} de ${totalTests} EXITOSAS`)
   console.log("==================================================")
