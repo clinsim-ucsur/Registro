@@ -386,7 +386,15 @@ export function buildScheduleGridFromPositionedItems(
 export async function extractScheduleGridFromPdfBuffer(
   buffer: Uint8Array
 ): Promise<PdfGridExtractionResult> {
-  // Import dinámico del build legacy de pdfjs-dist para Node.js (sin Web Worker)
+  // Precargar explícitamente el worker en memoria (globalThis.pdfjsWorker) para Vercel Serverless,
+  // evitando que pdf.mjs falle buscando './pdf.worker.mjs' por ruta dinámica en /var/task/node_modules
+  if (!(globalThis as any).pdfjsWorker?.WorkerMessageHandler) {
+    // @ts-expect-error pdfjs-dist no expone declaración .d.ts para pdf.worker.mjs
+    const pdfWorker: any = await import("pdfjs-dist/legacy/build/pdf.worker.mjs")
+    ;(globalThis as any).pdfjsWorker = pdfWorker
+  }
+
+  // Import dinámico del build legacy de pdfjs-dist para Node.js
   const pdfjsLib: any = await import("pdfjs-dist/legacy/build/pdf.mjs")
 
   const loadingTask = pdfjsLib.getDocument({
