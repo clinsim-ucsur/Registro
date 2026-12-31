@@ -1049,12 +1049,12 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
     )
   }, [campuses])
 
-  // Cerrar selector popup al hacer clic fuera
+  // Cerrar selector horizontal al hacer clic fuera (ignorando el panel y las celdas del calendario)
   useEffect(() => {
     if (!activeCellPopup) return
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null
-      if (target && !target.closest("[data-cell-popup]")) {
+      if (target && !target.closest("[data-cell-popup]") && !target.closest("[data-matrix-cell]")) {
         setActiveCellPopup(null)
       }
     }
@@ -3037,30 +3037,6 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                                 const isPopupOpen =
                                   activeCellPopup?.rowId === row.rowId && activeCellPopup?.day === meta.dayNumber
 
-                                const cellCampusCanon = canonicalCampusName(dayCell.campusName || row.campusName)
-                                const baseCampusCanon = canonicalCampusName(row.campusName)
-                                const isRotated = cellCampusCanon !== baseCampusCanon
-
-                                const currentShiftLetter = (() => {
-                                  const tok = (dayCell.token || "").toUpperCase().trim()
-                                  if (tok === "D" || tok === "DESC" || tok === "LIBRE") return "D"
-                                  if (tok.startsWith("EV")) return "EV"
-                                  if (tok === "F") return "F"
-                                  if (tok === "VAC") return "VAC"
-                                  if (tok.startsWith("T")) return "T"
-                                  if (tok.startsWith("I")) return "I"
-                                  if (tok.startsWith("M")) return "M"
-                                  return "D"
-                                })()
-
-                                const isNearRightEdge = meta.dayNumber > matrixPreview.daysInMonth - 4
-                                const isNearLeftEdge = meta.dayNumber < 4
-                                const popupPositionClass = isNearRightEdge
-                                  ? "right-0"
-                                  : isNearLeftEdge
-                                  ? "left-0"
-                                  : "left-1/2 -translate-x-1/2"
-
                                 // Colorimetría exacta de la ficha
                                 let badgeColor = "bg-white text-slate-400 hover:bg-slate-100"
                                 if (dayCell.token === "M") {
@@ -3102,6 +3078,7 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                                   >
                                     <button
                                       type="button"
+                                      data-matrix-cell="true"
                                       onClick={() => {
                                         if (isPopupOpen) setActiveCellPopup(null)
                                         else setActiveCellPopup({ rowId: row.rowId, day: meta.dayNumber })
@@ -3113,227 +3090,6 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                                     >
                                       {dayCell.token || "—"}
                                     </button>
-
-                                    {/* Selector Rápido Popup */}
-                                    {isPopupOpen && (
-                                      <div
-                                        data-cell-popup="true"
-                                        onClick={(e) => e.stopPropagation()}
-                                        className={`absolute top-full ${popupPositionClass} mt-1.5 z-50 bg-white border border-slate-300 rounded-2xl shadow-2xl p-3 w-64 text-left animate-fade-in-up ring-1 ring-black/5`}
-                                      >
-                                        {/* Cabecera */}
-                                        <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2.5">
-                                          <div>
-                                            <div className="text-xs font-black text-slate-800 flex items-center gap-1.5">
-                                              <span>Día {meta.dayNumber} ({meta.dayLetter})</span>
-                                              {isSunday && (
-                                                <span className="text-[10px] font-bold px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded">
-                                                  Dom
-                                                </span>
-                                              )}
-                                            </div>
-                                            <p className="text-[10px] text-slate-500 truncate max-w-[170px]" title={row.name}>
-                                              {row.name}
-                                            </p>
-                                          </div>
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation()
-                                              setActiveCellPopup(null)
-                                            }}
-                                            className="w-6 h-6 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
-                                            title="Cerrar ventana"
-                                          >
-                                            <X size={14} />
-                                          </button>
-                                        </div>
-
-                                        {/* Selector de Sede para este día (Rotación sin saturar) */}
-                                        <div className="mb-3">
-                                          <div className="flex items-center justify-between mb-1">
-                                            <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1">
-                                              <MapPin size={11} className="text-blue-600" />
-                                              Sede asignada:
-                                            </label>
-                                            {isRotated && (
-                                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700">
-                                                Rotación
-                                              </span>
-                                            )}
-                                          </div>
-                                          <select
-                                            value={cellCampusCanon}
-                                            onChange={(e) => {
-                                              updateMatrixCellCampus(row.rowId, meta.dayNumber, e.target.value)
-                                            }}
-                                            className="w-full text-xs font-semibold py-1.5 px-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all cursor-pointer"
-                                          >
-                                            <option value={baseCampusCanon}>
-                                              📍 Sede habitual ({baseCampusCanon})
-                                            </option>
-                                            {availableCampusList
-                                              .filter((s) => s !== baseCampusCanon)
-                                              .map((s) => (
-                                                <option key={s} value={s}>
-                                                  🔄 Rotar a: {s}
-                                                </option>
-                                              ))}
-                                          </select>
-                                        </div>
-
-                                        {/* Turnos Básicos (Mañana, Tarde, Intermedio, Evento, Descanso) */}
-                                        <div className="mb-2.5">
-                                          <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1.5">
-                                            Turnos Principales:
-                                          </span>
-                                          {/* M, T, I */}
-                                          <div className="grid grid-cols-3 gap-1 mb-1.5">
-                                            {[
-                                              { key: "M", label: "Mañana", desc: "06:00" },
-                                              { key: "T", label: isSunday ? "Tarde/09h" : "Tarde", desc: isSunday ? "09:00" : "13:00" },
-                                              { key: "I", label: "Interm.", desc: "08:00" },
-                                            ].map((shiftOpt) => {
-                                              const isSelected = currentShiftLetter === shiftOpt.key
-                                              return (
-                                                <button
-                                                  key={shiftOpt.key}
-                                                  type="button"
-                                                  onClick={() => {
-                                                    updateMatrixCellShiftAndCampus(
-                                                      row.rowId,
-                                                      meta.dayNumber,
-                                                      shiftOpt.key as any,
-                                                      cellCampusCanon
-                                                    )
-                                                    setActiveCellPopup(null)
-                                                  }}
-                                                  className={`p-1.5 rounded-lg border text-center transition-all ${
-                                                    isSelected
-                                                      ? "bg-blue-600 text-white border-blue-600 shadow-sm font-black"
-                                                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-blue-50 hover:border-blue-300 font-bold"
-                                                  }`}
-                                                >
-                                                  <div className="text-xs font-black leading-tight">
-                                                    {shiftOpt.key}
-                                                    {isRotated ? `(${getCampusCode(cellCampusCanon)})` : ""}
-                                                  </div>
-                                                  <div className={`text-[9px] ${isSelected ? "text-blue-100" : "text-slate-400"}`}>
-                                                    {shiftOpt.label}
-                                                  </div>
-                                                </button>
-                                              )
-                                            })}
-                                          </div>
-
-                                          {/* EV (Evento) y D (Descanso) */}
-                                          <div className="grid grid-cols-2 gap-1.5">
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                updateMatrixCellShiftAndCampus(
-                                                  row.rowId,
-                                                  meta.dayNumber,
-                                                  "EV",
-                                                  cellCampusCanon
-                                                )
-                                                setActiveCellPopup(null)
-                                              }}
-                                              className={`px-2 py-1.5 rounded-lg border text-left transition-all flex items-center justify-between ${
-                                                currentShiftLetter === "EV"
-                                                  ? "bg-violet-600 text-white border-violet-600 shadow-sm font-black"
-                                                  : "bg-violet-50/70 text-violet-800 border-violet-200 hover:bg-violet-100 font-bold"
-                                              }`}
-                                            >
-                                              <div>
-                                                <div className="text-xs font-black leading-tight">EV</div>
-                                                <div className={`text-[9px] ${currentShiftLetter === "EV" ? "text-violet-100" : "text-violet-600"}`}>
-                                                  Evento / Comisión
-                                                </div>
-                                              </div>
-                                              <span className="text-xs">✈️</span>
-                                            </button>
-
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                updateMatrixCellShiftAndCampus(
-                                                  row.rowId,
-                                                  meta.dayNumber,
-                                                  "D",
-                                                  cellCampusCanon
-                                                )
-                                                setActiveCellPopup(null)
-                                              }}
-                                              className={`px-2 py-1.5 rounded-lg border text-left transition-all flex items-center justify-between ${
-                                                currentShiftLetter === "D"
-                                                  ? "bg-slate-700 text-white border-slate-700 shadow-sm font-black"
-                                                  : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 font-bold"
-                                              }`}
-                                            >
-                                              <div>
-                                                <div className="text-xs font-black leading-tight">D</div>
-                                                <div className={`text-[9px] ${currentShiftLetter === "D" ? "text-slate-200" : "text-slate-400"}`}>
-                                                  Descanso
-                                                </div>
-                                              </div>
-                                              <span className="text-xs">💤</span>
-                                            </button>
-                                          </div>
-                                        </div>
-
-                                        {/* Feriado y Vacaciones (Separados como solicitó el usuario) */}
-                                        <div className="pt-2 border-t border-slate-100">
-                                          <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5 flex items-center justify-between">
-                                            <span>Otros Estados:</span>
-                                            <span className="text-[9px] text-slate-400 font-normal">Feriados / Permisos</span>
-                                          </div>
-                                          <div className="grid grid-cols-2 gap-1.5">
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                updateMatrixCellShiftAndCampus(row.rowId, meta.dayNumber, "F")
-                                                setActiveCellPopup(null)
-                                              }}
-                                              className={`px-2 py-1.5 rounded-lg border text-left transition-all flex items-center justify-between ${
-                                                currentShiftLetter === "F"
-                                                  ? "bg-yellow-500 text-slate-950 border-yellow-500 shadow-sm font-black"
-                                                  : "bg-yellow-50 text-yellow-800 border-yellow-200 hover:bg-yellow-100 font-bold"
-                                              }`}
-                                            >
-                                              <div>
-                                                <div className="text-xs font-black leading-tight">F</div>
-                                                <div className={`text-[9px] ${currentShiftLetter === "F" ? "text-yellow-900" : "text-yellow-600"}`}>
-                                                  Feriado
-                                                </div>
-                                              </div>
-                                              <span className="text-xs">🚩</span>
-                                            </button>
-
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                updateMatrixCellShiftAndCampus(row.rowId, meta.dayNumber, "VAC")
-                                                setActiveCellPopup(null)
-                                              }}
-                                              className={`px-2 py-1.5 rounded-lg border text-left transition-all flex items-center justify-between ${
-                                                currentShiftLetter === "VAC"
-                                                  ? "bg-emerald-600 text-white border-emerald-600 shadow-sm font-black"
-                                                  : "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100 font-bold"
-                                              }`}
-                                            >
-                                              <div>
-                                                <div className="text-xs font-black leading-tight">VAC</div>
-                                                <div className={`text-[9px] ${currentShiftLetter === "VAC" ? "text-emerald-100" : "text-emerald-600"}`}>
-                                                  Vacaciones
-                                                </div>
-                                              </div>
-                                              <span className="text-xs">🏖️</span>
-                                            </button>
-                                          </div>
-                                        </div>
-                                      </div>
-                                    )}
                                   </td>
                                 )
                               })}
@@ -3346,6 +3102,215 @@ export function DashboardSchedules({ initialSchedules = [], technicians = [], ca
                 </tbody>
               </table>
             </div>
+
+            {/* BARRA HORIZONTAL DE ASIGNACIÓN DE TURNO / ESTADO (Solo visible al seleccionar una celda; sin scroll y sin tapar la tabla) */}
+            {activeCellPopup && (() => {
+              const activeRow = matrixPreview.rows.find((r) => r.rowId === activeCellPopup.rowId)
+              const activeMeta = matrixPreview.daysMeta.find((m) => m.dayNumber === activeCellPopup.day)
+              if (!activeRow || !activeMeta) return null
+
+              const activeCell = activeRow.days[activeMeta.dayNumber] || {
+                token: "D",
+                shift: Shift.DESCANSO,
+                campusName: activeRow.campusName,
+                entryTime: "00:00",
+              }
+              const cellCampusCanon = canonicalCampusName(activeCell.campusName || activeRow.campusName)
+              const baseCampusCanon = canonicalCampusName(activeRow.campusName)
+              const isRotated = cellCampusCanon !== baseCampusCanon
+              const isSun = activeMeta.isSunday
+
+              const currentShiftLetter = (() => {
+                const tok = (activeCell.token || "").toUpperCase().trim()
+                if (tok === "D" || tok === "DESC" || tok === "LIBRE") return "D"
+                if (tok.startsWith("EV")) return "EV"
+                if (tok === "F") return "F"
+                if (tok === "VAC") return "VAC"
+                if (tok.startsWith("T")) return "T"
+                if (tok.startsWith("I")) return "I"
+                if (tok.startsWith("M")) return "M"
+                return "D"
+              })()
+
+              return (
+                <div
+                  data-cell-popup="true"
+                  className="bg-white border-2 border-blue-500/80 rounded-2xl shadow-xl shadow-blue-900/10 px-4 py-3 animate-fade-in-up"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    {/* Identificación del día y técnico */}
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-1 bg-slate-100 rounded-xl p-1 border border-slate-200">
+                        <button
+                          type="button"
+                          disabled={activeMeta.dayNumber <= 1}
+                          onClick={() =>
+                            setActiveCellPopup({
+                              rowId: activeRow.rowId,
+                              day: Math.max(1, activeMeta.dayNumber - 1),
+                            })
+                          }
+                          className="p-1 rounded-lg hover:bg-white text-slate-600 disabled:opacity-30 transition-colors"
+                          title="Día anterior"
+                        >
+                          <ChevronLeft size={14} />
+                        </button>
+                        <span className="px-2 text-xs font-black text-slate-900 whitespace-nowrap flex items-center gap-1">
+                          Día {activeMeta.dayNumber} ({activeMeta.dayLetter})
+                          {isSun && (
+                            <span className="text-[10px] font-black px-1.5 py-0.5 bg-amber-200 text-amber-900 rounded">
+                              Dom
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={activeMeta.dayNumber >= matrixPreview.daysInMonth}
+                          onClick={() =>
+                            setActiveCellPopup({
+                              rowId: activeRow.rowId,
+                              day: Math.min(matrixPreview.daysInMonth, activeMeta.dayNumber + 1),
+                            })
+                          }
+                          className="p-1 rounded-lg hover:bg-white text-slate-600 disabled:opacity-30 transition-colors"
+                          title="Día siguiente"
+                        >
+                          <ChevronRight size={14} />
+                        </button>
+                      </div>
+
+                      <div className="min-w-0">
+                        <p className="text-xs font-black text-slate-800 truncate max-w-[200px]" title={activeRow.name}>
+                          {activeRow.name}
+                        </p>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <MapPin size={11} className="text-blue-600 shrink-0" />
+                          <select
+                            value={cellCampusCanon}
+                            onChange={(e) => {
+                              updateMatrixCellCampus(activeRow.rowId, activeMeta.dayNumber, e.target.value)
+                            }}
+                            className="text-[11px] font-bold py-0.5 px-1.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                          >
+                            <option value={baseCampusCanon}>Sede habitual ({baseCampusCanon})</option>
+                            {availableCampusList
+                              .filter((s) => s !== baseCampusCanon)
+                              .map((s) => (
+                                <option key={s} value={s}>
+                                  🔄 Rotar a: {s}
+                                </option>
+                              ))}
+                          </select>
+                          {isRotated && (
+                            <span className="text-[9px] font-black px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 shrink-0">
+                              Rotación
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Todas las opciones de turno y estado en UNA SOLA FILA HORIZONTAL */}
+                    <div className="flex flex-wrap items-center gap-1.5 flex-1 justify-end">
+                      {[
+                        {
+                          key: "M" as const,
+                          code: isRotated ? `M(${getCampusCode(cellCampusCanon)})` : "M",
+                          label: "Mañana",
+                          sub: "06:00",
+                          activeCls: "bg-teal-600 text-white border-teal-600 shadow-sm",
+                          idleCls: "bg-teal-50/70 text-teal-900 border-teal-200 hover:bg-teal-100",
+                        },
+                        {
+                          key: "T" as const,
+                          code: isRotated ? `T(${getCampusCode(cellCampusCanon)})` : "T",
+                          label: isSun ? "Tarde/09h" : "Tarde",
+                          sub: isSun ? "09:00" : "13:00",
+                          activeCls: "bg-amber-600 text-white border-amber-600 shadow-sm",
+                          idleCls: "bg-amber-50/80 text-amber-900 border-amber-200 hover:bg-amber-100",
+                        },
+                        {
+                          key: "I" as const,
+                          code: isRotated ? `I(${getCampusCode(cellCampusCanon)})` : "I",
+                          label: "Interm.",
+                          sub: "08:00",
+                          activeCls: "bg-blue-600 text-white border-blue-600 shadow-sm",
+                          idleCls: "bg-blue-50/80 text-blue-900 border-blue-200 hover:bg-blue-100",
+                        },
+                        {
+                          key: "EV" as const,
+                          code: "EV ✈️",
+                          label: "Evento",
+                          sub: "Comisión",
+                          activeCls: "bg-violet-600 text-white border-violet-600 shadow-sm",
+                          idleCls: "bg-violet-50/80 text-violet-900 border-violet-200 hover:bg-violet-100",
+                        },
+                        {
+                          key: "D" as const,
+                          code: "D 💤",
+                          label: "Descanso",
+                          sub: "Libre",
+                          activeCls: "bg-slate-800 text-white border-slate-800 shadow-sm",
+                          idleCls: "bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200",
+                        },
+                        {
+                          key: "F" as const,
+                          code: "F 🚩",
+                          label: "Feriado",
+                          sub: "No lab.",
+                          activeCls: "bg-yellow-500 text-slate-950 border-yellow-500 shadow-sm",
+                          idleCls: "bg-yellow-50 text-yellow-900 border-yellow-300 hover:bg-yellow-100",
+                        },
+                        {
+                          key: "VAC" as const,
+                          code: "VAC 🏖️",
+                          label: "Vacaciones",
+                          sub: "Permiso",
+                          activeCls: "bg-orange-500 text-white border-orange-500 shadow-sm",
+                          idleCls: "bg-orange-50 text-orange-900 border-orange-300 hover:bg-orange-100",
+                        },
+                      ].map((opt) => {
+                        const isSelected = currentShiftLetter === opt.key
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => {
+                              updateMatrixCellShiftAndCampus(
+                                activeRow.rowId,
+                                activeMeta.dayNumber,
+                                opt.key,
+                                opt.key === "F" || opt.key === "VAC" ? undefined : cellCampusCanon
+                              )
+                              setActiveCellPopup(null)
+                            }}
+                            className={`px-3 py-1.5 rounded-xl border text-center transition-all min-w-[74px] ${
+                              isSelected
+                                ? `${opt.activeCls} font-black scale-[1.03]`
+                                : `${opt.idleCls} font-bold`
+                            }`}
+                          >
+                            <div className="text-xs font-black leading-tight">{opt.code}</div>
+                            <div className={`text-[9px] leading-tight mt-0.5 ${isSelected ? "opacity-90" : "opacity-75"}`}>
+                              {opt.label}
+                            </div>
+                          </button>
+                        )
+                      })}
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveCellPopup(null)}
+                        className="ml-1 w-8 h-8 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 border border-transparent hover:border-slate-200 transition-colors shrink-0"
+                        title="Cerrar barra de asignación"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            })()}
 
             {/* Footer con Resumen y Botón de Confirmación */}
             <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-3 border-t border-slate-200 bg-slate-50 p-4 rounded-xl">
